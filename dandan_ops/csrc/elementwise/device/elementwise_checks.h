@@ -3,7 +3,6 @@
 #include <climits>
 #include <cfloat>
 #include <cmath>
-#include <cstdint>
 #include <initializer_list>
 
 inline void check_elementwise(const at::Tensor& x,

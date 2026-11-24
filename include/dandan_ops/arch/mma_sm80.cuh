@@ -41,20 +41,11 @@ __device__ __forceinline__ void ldmatrix_x4(uint32_t& r0, uint32_t& r1, uint32_t
   r3 = reg[3];
 }
 
-__device__ __forceinline__ void ldmatrix_x4_trans(uint32_t (&reg)[4], uint32_t address) {
-  asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];"
-               : "=r"(reg[0]), "=r"(reg[1]), "=r"(reg[2]), "=r"(reg[3])
-               : "r"(address));
-}
-
 __device__ __forceinline__ void ldmatrix_x4_trans(uint32_t& r0, uint32_t& r1, uint32_t& r2,
                                                   uint32_t& r3, uint32_t address) {
-  uint32_t reg[4];
-  ldmatrix_x4_trans(reg, address);
-  r0 = reg[0];
-  r1 = reg[1];
-  r2 = reg[2];
-  r3 = reg[3];
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];"
+               : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+               : "r"(address));
 }
 
 // D = A * B + D with FP32 accumulation, row-major A and column-major B

@@ -59,7 +59,6 @@ if os.environ.get("DANDAN_BUILD_CUDA", "1") != "0" and torch.version.cuda is not
         name="dandan_ops._C",
         sources=[
             "dandan_ops/csrc/bindings.cpp",
-            "dandan_ops/csrc/gemm/device/gemm_aten.cpp",
             "dandan_ops/csrc/gemm/device/hgemm.cu",
             "dandan_ops/csrc/gemm/device/hgemm_sm120.cu",
             "dandan_ops/csrc/gemm/device/grouped_gemm.cu",
@@ -91,7 +90,7 @@ setup(
     package_data={"dandan_ops": ["profiles/*.json"]},
     python_requires=">=3.10",
     install_requires=["torch>=2.9"],
-    extras_require={"myvllm": ["numpy>=1.26"], "dev": ["pytest>=8", "numpy>=1.26"]},
+    extras_require={"dev": ["pytest>=8"]},
     ext_modules=ext_modules,
     cmdclass={"build_ext": BuildExtension},
 )

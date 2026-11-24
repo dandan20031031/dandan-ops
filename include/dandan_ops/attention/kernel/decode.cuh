@@ -1,5 +1,4 @@
 #pragma once
-#include <cstdint>
 #include <math.h>
 
 #include <cuda_bf16.h>

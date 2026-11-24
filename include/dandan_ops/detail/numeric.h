@@ -50,11 +50,8 @@ __device__ __forceinline__ uint32_t pack_pair(float low, float high) {
   }
 }
 
-// Inference epilogue rounding: FP32 accumulator straight to the operand dtype.
-template <typename T>
-__device__ __forceinline__ T round_output(float value) {
-  return from_float<T>(value);
-}
+// Inference epilogue rounding uses from_float<T> directly: the FP32
+// accumulator is rounded once, at the documented store point.
 
 }  // namespace detail
 }  // namespace dandan_ops

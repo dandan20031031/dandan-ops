@@ -4,7 +4,6 @@
 
 #include <cuda_runtime.h>
 
-#include <dandan_ops/arch/arch.h>
 #include <dandan_ops/arch/copy_sm80.cuh>
 #include <dandan_ops/arch/mma_sm80.cuh>
 #include <dandan_ops/arch/ptx.h>
@@ -22,7 +21,7 @@ using dandan_ops::arch::cp_async_wait_group_1;
 using dandan_ops::arch::ldmatrix_x4;
 using dandan_ops::arch::mma;
 using dandan_ops::arch::swizzle;
-using dandan_ops::detail::round_output;
+using dandan_ops::detail::from_float;
 
 // Warp split along N: small-M tiles would otherwise leave whole warps idle.
 template <int BM>
@@ -62,7 +61,7 @@ __device__ __forceinline__ void load_tile(
             #pragma unroll
             for (int j = 0; j < 8; ++j)
                 ptr[j] = (gr < rows && gk + j < K)
-                    ? src[int64_t(gr) * K + gk + j] : round_output<T>(0.0f);
+                    ? src[int64_t(gr) * K + gk + j] : from_float<T>(0.0f);
         }
     }
 }
@@ -110,10 +109,10 @@ __device__ __forceinline__ void compute_tile_pipeline(
     for (int n = 0; n < WN / 8; ++n) {
         const int row = off_m + warp_m * WM + lane / 4;
         const int col = off_n + warp_n * WN + n * 8 + (lane % 4) * 2;
-        if (row < M && col < N) C[int64_t(row) * N + col] = round_output<T>(acc[n][0]);
-        if (row < M && col + 1 < N) C[int64_t(row) * N + col + 1] = round_output<T>(acc[n][1]);
-        if (row + 8 < M && col < N) C[int64_t(row + 8) * N + col] = round_output<T>(acc[n][2]);
-        if (row + 8 < M && col + 1 < N) C[int64_t(row + 8) * N + col + 1] = round_output<T>(acc[n][3]);
+        if (row < M && col < N) C[int64_t(row) * N + col] = from_float<T>(acc[n][0]);
+        if (row < M && col + 1 < N) C[int64_t(row) * N + col + 1] = from_float<T>(acc[n][1]);
+        if (row + 8 < M && col < N) C[int64_t(row + 8) * N + col] = from_float<T>(acc[n][2]);
+        if (row + 8 < M && col + 1 < N) C[int64_t(row + 8) * N + col + 1] = from_float<T>(acc[n][3]);
     }
 }
 

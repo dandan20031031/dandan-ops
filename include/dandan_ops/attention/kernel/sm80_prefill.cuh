@@ -20,7 +20,6 @@ using dandan_ops::arch::ldmatrix_x4;
 using dandan_ops::arch::ldmatrix_x4_trans;
 using dandan_ops::arch::mma_m16n8k16;
 using dandan_ops::arch::shared_address;
-using dandan_ops::detail::as_float;
 using dandan_ops::detail::from_float;
 using dandan_ops::detail::pack_pair;
 

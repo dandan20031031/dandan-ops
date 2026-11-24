@@ -2,7 +2,7 @@
 
 运行库只读取 `dandan_ops/profiles/` 的离线路由；不会导入 benchmark，也不会运行时调优。
 新报告默认写入忽略的 `build/benchmarks/`，避免每次测试在源码目录留下文件。
-`benchmarks/results/` 只保留六份历史测量报告：
+`benchmarks/results/` 只保留四份历史测量报告：
 
 | 报告 | 保留原因 |
 |---|---|
@@ -10,8 +10,6 @@
 | [bench_elementwise.json](../benchmarks/results/bench_elementwise.json) | FP16/BF16 小算子结果，Graph 与 eager 分开 |
 | [bench_flash_dispatch.json](../benchmarks/results/bench_flash_dispatch.json) | 自写 Attention、SDPA math、cuDNN 的对照 |
 | [bench_qwen3_graph.json](../benchmarks/results/bench_qwen3_graph.json) | 旧/新路由的真实 Qwen3 Graph 验证 |
-| [bench_decode_buffers.json](../benchmarks/results/bench_decode_buffers.json) | 旧引擎 16-token 元数据缓冲对照 |
-| [bench_decode_buffers_32.json](../benchmarks/results/bench_decode_buffers_32.json) | 同条件 32-token 复测 |
 
 历史迭代、失败/冒烟报告和旧开发日志已移出工作目录。先前已发布的报告可从
 [清理前版本](https://github.com/dandan20031031/dandan-ops/tree/1800a2c/benchmarks/results)
@@ -42,16 +40,11 @@ MFU 的分子只统计有效行，tile 填充和调度开销计入实测用时�
 只有设备、GPU 架构、PyTorch/CUDA、dtype、布局和精确形状匹配时才使用 profile。
 应在目标机器重新校准后更新；不要把选择 PyTorch 路由写成自写 GEMM 超过 cuBLAS。
 
-以下可选入口还需要兼容引擎及自行取得的模型权重，脚本不修改引擎源码或触发引擎 JIT：
+`bench_qwen3_graph` 还需要兼容引擎及自行取得的模型权重，脚本不修改引擎源码或触发引擎 JIT：
 
 ```powershell
 python -m benchmarks.bench_qwen3_graph --engine ../myvllm --model ../myvllm/models/Qwen3-0.6B --batches 1 2 4 8 --tokens 16 --repeats 11
-python -m benchmarks.bench_decode_buffers --engine ../myvllm --model ../myvllm/models/Qwen3-0.6B --batches 1 2 4 8 --tokens 16 --repeats 11 --warmup 2
 ```
-
-decode 缓冲实验对应旧引擎 `ae967dd`，不是新版原生缓冲/图内采样实现的性能结论。
-两路分别拥有 KV/cache/runtime/Graph；固定生成长度并忽略 EOS，包含调度、采样、token 回传和 KV 写入，
-排除 prefill 和 capture。当前入口使用 BF16 dense 权重，历史报告使用 FP16/INT4 路径。不同 token 预算、不同 CUDA 版本的结果不能混算倍率。
 
 ## 当前小算子与 Attention 结果
 
@@ -86,9 +79,9 @@ benchmark 在计时外用 profiler 确认自动后端、探测强制后端；可
 
 ## 验证范围
 
-回归测试包含 CPU/reference、数值契约、未对齐/尾块、stream、CUDA Graph、量化与可选引擎集成。
-清理后的完整回归为 393 passed、1 skipped，跳过项为新版引擎不适用的旧 Graph API 模块。
-Attention 扩展后的完整回归为 **528 passed、1 skipped**；新增测试和 sanitizer 范围见
+回归测试包含 CPU/reference、数值契约、未对齐/尾块、stream 和 CUDA Graph。
+当前完整回归为 **350 passed、4 skipped**（另有 5 项 ABI/adapter 用例需要可创建的临时目录）；
+新增测试和 sanitizer 范围见
 [Attention 验证](ATTENTION.md#接入范围与复现)。
 小型 Qwen3 FP16/BF16 prefill 和三步缓存 decode 的 logits 在容差内、argmax 一致。
 GPU wheel 在独立安装目标及新进程中验证；复现命令见 [贡献说明](../CONTRIBUTING.md)。

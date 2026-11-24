@@ -22,11 +22,10 @@ CUDA Toolkit 12.8，Visual Studio 2022 MSVC 14.44。** Linux 和其他 GPU 尚�
 | Norm / Softmax | FP16/BF16/FP32 RMSNorm，FP32 LayerNorm/Softmax；梯度需求回退 PyTorch |
 | 融合小算子 | FP16/BF16 残差 + RMSNorm、SiLU × Mul；明确舍入约定，不修改输入 |
 | 后端选择 | `auto` + 显式后端；98 条离线路由严格匹配设备、版本和精确形状 |
-| 可选引擎适配 | myvllm CUDA Graph decode 元数据缓冲复用 |
 
 Attention 新增独立分页 decode 接口，读取物理 KV 页；KV 分配、写入和请求归属继续由引擎负责。
 变长 prefill 使用 packed 布局。三种接口与 Graph metadata 更新约定见 [Attention 接入说明](docs/ATTENTION.md)。
-当前尚未将新接口替换进 myvllm，也未验证 Qwen3.5 完整模型生成。
+当前尚未接入推理引擎，也未验证 Qwen3.5 完整模型生成。
 
 ## 安装
 
@@ -61,15 +60,15 @@ python -m pytest -q
 
 ### CPU / reference 开发
 
-无需 CUDA 扩展即可使用 CPU fallback 和量化格式接口。在装好 PyTorch、setuptools、wheel 后：
+无需 CUDA 扩展即可使用 CPU fallback。在装好 PyTorch、setuptools、wheel 后：
 
 ```bash
 DANDAN_BUILD_CUDA=0 python -m pip install -e '.[dev]' --no-build-isolation
 python -m pytest -q
 ```
 
-PowerShell 使用 `$env:DANDAN_BUILD_CUDA='0'` 设置同一开关。GPU 专项和缺少 myvllm
-checkout 的可选集成测试会跳过。CPU CI 不代表 CUDA 构建或性能已经跨平台验证。
+PowerShell 使用 `$env:DANDAN_BUILD_CUDA='0'` 设置同一开关。GPU 专项测试会跳过。
+CPU CI 不代表 CUDA 构建或性能已经跨平台验证。
 
 ## 使用
 
@@ -129,57 +128,19 @@ activated = ops.silu_and_mul(normalized, summed)
 执行信息会说明后端、回退原因及输入复制；Attention 通过 `flash_attention_execution_info`
 查询。数值、空输入、布局和发布验证约定见 [小算子接口](docs/DEVELOPMENT.md#normsoftmax-与融合小算子)。
 
-## 可选 myvllm 集成
-
-库可独立安装；myvllm、模型权重和 tokenizer 不随仓库分发。集成测试通过 `MYVLLM_ROOT`
-指向兼容的引擎 checkout，使用已经构建的引擎扩展，不触发引擎 JIT。
-元数据缓冲适配器针对引擎 `ae967dd` 的旧 Graph API；新版引擎已经内置元数据缓冲和图内采样，
-应直接使用其原生 runtime，库会拒绝重复安装旧版适配器，相应旧接口集成测试会跳过。
-
-```python
-from dandan_ops.integrations.myvllm_decode import install_buffered_decode
-
-# runner.model 已加载，Graph 尚未捕获。
-runtime = runner.create_batch_runtime(use_cuda_graph=True)
-executor = install_buffered_decode(runtime)
-try:
-    executor.prepare(4, 16)  # 启动阶段准备实际会使用的 bucket。
-    # 后续照常 scheduler.add_request(...)、runtime.step()。
-finally:
-    executor.close()
-```
-
-缓冲适配器按 bucket 复用 pinned CPU/GPU slab，
-每步一次 H2D 上传元数据，保留引擎采样与调度；要求单 CPU 执行线程、单 CUDA stream。
-安装、scratch 所有权和关闭恢复约定见 [接入说明](docs/DEVELOPMENT.md#可选-decode-元数据缓冲适配)。
-
 ## 性能与验证
 
 实测区分单算子、完整 forward 和实际生成循环，不把 microbenchmark 倍率当成端到端收益。
-历史 Qwen3-0.6B 实验使用相同的 FP16/INT4 推理后端，记录了 CUDA Graph 元数据缓冲复用的 decode step 延迟：
-
-| Batch | 原生元数据 | 缓冲复用 |
-|---:|---:|---:|
-| 1 | 2.412 ms | 2.206 ms |
-| 2 | 2.662 ms | 2.415 ms |
-| 4 | 3.160 ms | 2.955 ms |
-| 8 | 4.574 ms | 4.017 ms |
-
-RTX 5080/cu128、固定生成 16 token、忽略 EOS、11 轮随机交错的中位数；每步处理 B 个请求。
-包含调度、采样、token 回传和 KV 写入，排除 prefill、capture、权重打包。
-32-token 预算复测延迟下降 6.5%–8.4%；配对轮次 token 一致。
-这些是短上下文实验，不代表长上下文或在线服务的吞吐。
 
 详见 [基准与复现](docs/BENCHMARKS.md)，支撑当前结论的原始 JSON 数据保留在仓库。
 报告集中在 [benchmarks/results](benchmarks/results/)，供复核与离线校准使用；
 运行时只读取 `dandan_ops/profiles/` 中的后端路由表。
-历史发布验证：兼容 `ae967dd` 引擎的全部测试 **317 passed**；Norm/融合算子阶段新版引擎环境
-**393 passed, 1 skipped**；Attention 扩展后为 **528 passed, 1 skipped**。
-新增能力、135 项 Attention 测试及 sanitizer 范围见 [接入说明](docs/ATTENTION.md)。
-跳过项为旧接口集成模块；ABI 发现测试覆盖 Windows/Linux 文件命名。
-已有 CUDA 测试覆盖尾块、未对齐输入、非默认 stream、CUDA Graph、数值契约、KV 隔离和异常恢复。
-本轮新增 Norm/Softmax 数值回归、梯度回退及 FP16/BF16 融合测试，也验证了小型 Qwen3
-prefill 与三步缓存 decode。构建和 wheel 验证命令见 [贡献说明](CONTRIBUTING.md)。
+当前完整回归为 **350 passed、4 skipped**（另有 5 项 ABI/adapter 用例需要可创建的临时目录）；
+135 项 Attention 测试及 sanitizer 范围
+见 [接入说明](docs/ATTENTION.md)。ABI 发现测试覆盖 Windows/Linux 文件命名。
+已有 CUDA 测试覆盖尾块、未对齐输入、非默认 stream、CUDA Graph、数值契约、KV 隔离和异常恢复，
+以及 Norm/Softmax 数值回归、梯度回退和 FP16/BF16 融合；小型 Qwen3 prefill 与三步缓存 decode
+也在覆盖范围内。构建和 wheel 验证命令见 [贡献说明](CONTRIBUTING.md)。
 
 ## 文件保留原则
 
@@ -194,7 +155,7 @@ prefill 与三步缓存 decode。构建和 wheel 验证命令见 [贡献说明](
 
 ## 常用算子的补充顺序
 
-现有 GEMM、量化、Norm/融合和 dense/packed/paged Attention 已覆盖主要计算。
+现有 GEMM、Norm/融合和 dense/packed/paged Attention 已覆盖主要计算。
 下一步优先评估 **RoPE → KV cache 写入 → greedy argmax**，可复用引擎已有算法，
 围绕实际模型调用补齐接口。三者目前尚未作为本库公开算子提供；具体范围与验收见
 [算子补充评估](docs/DEVELOPMENT.md#常用算子补充评估)。
@@ -205,19 +166,17 @@ prefill 与三步缓存 decode。构建和 wheel 验证命令见 [贡献说明](
 dandan-ops/
 ├── dandan_ops/              Python 运行库
 │   ├── csrc/                扩展入口和各算子族的 device launcher
-│   ├── integrations/        可选引擎适配
 │   ├── profiles/            运行时后端路由表
 │   ├── functional.py        函数接口
 │   ├── attention.py         dense / packed / paged Attention 与 metadata plan
 │   ├── elementwise.py       Norm、Softmax 与融合小算子
-│   ├── quantization.py      INT4 格式与量化
 │   └── moe.py               BF16 Grouped GEMM 与 MoE FFN
 ├── include/dandan_ops/      CUDA kernel 实现
 │   ├── arch/                架构原语（mma / cp.async / TMA / mbarrier）
 │   └── detail/              共用数值约定
 ├── benchmarks/              benchmark 脚本
-│   └── results/             6 份支撑当前结论的原始报告
-├── tests/                   数值、边界与可选引擎集成测试
+│   └── results/             支撑当前结论的原始报告
+├── tests/                   数值、边界与 Graph 测试
 ├── scripts/                 构建、路由选择、wheel 验证
 ├── docs/                    接口约定与基准说明
 ├── .github/workflows/       CI

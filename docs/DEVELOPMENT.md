@@ -2,7 +2,6 @@
 
 当前安装方法和验证环境见 [README](../README.md)，性能数据与复现命令集中在
 [基准说明](BENCHMARKS.md)。本文件保留当前 API、数值与接入约定；逐轮实验日志已归档。
-新版 myvllm 已内置元数据缓冲和图内采样，使用其原生 runtime，旧适配器仅用于兼容旧接口。
 
 ## 架构扩展
 
@@ -127,8 +126,6 @@ CTA 通过行 tile 前缀和定位专家。完整行块使用 `32 × 64 × 64` t
 执行两次 Grouped GEMM，中间应用 SwiGLU，最后恢复 token 顺序并以 FP32 加权求和，
 返回 BF16 `[T,K]`。调用方负责专家选择及路由权重归一化。
 
-`quantize_int4`、`dequantize_int4`、`pack_int4` 和 `unpack_int4` 仍可用于独立权重处理。
-
 ## Norm/Softmax 与融合小算子
 
 Small operators use `backend="auto"`, `"cuda"` or `"torch"`. Existing positional
@@ -195,43 +192,3 @@ Public Norm wrappers flatten leading dimensions and restore the original shape.
 All diagnostics inspect metadata only and do not scan tensor values or time
 kernels. CUDA Graph capture is covered; this does not imply `torch.compile`
 or FakeTensor support.
-
-## 可选 decode 元数据缓冲适配
-
-`dandan_ops.integrations.myvllm_decode.install_buffered_decode(runtime)` 只可安装到 `ae967dd` 旧版
-myvllm 的 `NativeBatchRuntime` 实例，无需修改引擎源码。权重量化和后端选择完成后、
-Graph 捕获前安装；保持模型权重、scratch 配置和执行 stream 固定。
-它只替换该实例的 `decode_step`，prefill、调度、prefix cache、采样参数和 token 回传沿用引擎。
-默认检查 runner 的 `__graph_padding__` allocator owner 持有这些页且引用计数为 1；
-如通过其他 owner 预留 scratch，可显式传入 `scratch_owner=...`，这些页不得属于活跃请求或 prefix cache。
-
-每个 Graph bucket 分配一个 pinned CPU slab 和一个固定 GPU slab，连续保存
-`tokens[B] / positions[B] / block_tables[B,W]`；Graph 输入直接引用 GPU slab。
-每步按调度后的当前请求顺序重填全部行和尾列，一次异步 H2D 后 replay，不再逐行创建 CUDA tensor。
-inactive slot 使用各自私有 scratch 写页，允许共享只读 prefix，但当前写页必须独占。
-CPU 完整校验先于上传和惰性 capture；采样异常会先等待已提交 GPU 工作完成，再由引擎回收请求页。
-
-该适配器需要 NumPy，wheel 提供 `myvllm` extra。原 myvllm 环境已安装此依赖。
-
-```python
-from dandan_ops.integrations.myvllm_decode import install_buffered_decode
-
-# runner 的模型/权重/量化后端已就绪；缓存需能容纳 live pages 和 Graph scratch。
-runtime = runner.create_batch_runtime(
-    use_cuda_graph=True,
-    graph_batch_sizes=(1, 2, 4, 8),
-    graph_block_buckets=(4, 8, 16),
-)
-executor = install_buffered_decode(runtime)
-try:
-    # 启动时 prepare 将会使用的 bucket；未准备的 bucket 会在首次使用时捕获。
-    executor.prepare(4, 8)
-    # 后续照常 scheduler.add_request(...)、runtime.step()。
-    print(executor.execution_info())  # pinned 状态、地址、上传计数
-finally:
-    executor.close()  # 等待 GPU，恢复该实例原 decode_step；已有 Graph 仍可用。
-```
-
-当前实现面向单 CPU 执行线程、单 CUDA stream、同步采样回传的 Graph decode；安装到已捕获的 runtime 会拒绝。
-每个 bucket 的 pinned/GPU slab 各占 `8*B*(2+W)` 字节。`prepare()` 可在启动阶段完成
-分配和 capture，正式计时只包含 replay 路径。更换权重、stream 或 scratch 时应创建新 runtime。
