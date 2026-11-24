@@ -3,6 +3,9 @@ from importlib.machinery import EXTENSION_SUFFIXES
 from pathlib import Path
 import torch
 
+# Mirrors include/dandan_ops/version.h. The extension answers with a single
+# contract version, so one check covers every operator family.
+_CONTRACT_VERSION = 1
 _loaded = False
 
 
@@ -33,17 +36,11 @@ def load_extension(required=False):
         raise ImportError(f"ambiguous dandan_ops extensions: {libs}")
     torch.ops.load_library(str(libs[0]))
     try:
-        contract = torch.ops.dandan_ops.w4a16_contract_version()
+        contract = torch.ops.dandan_ops.dandan_ops_contract_version()
     except AttributeError as exc:
-        raise ImportError("stale dandan_ops binary: rebuild for W4A16 contract version 2") from exc
-    if contract != 2:
-        raise ImportError(f"incompatible W4A16 contract {contract}; rebuild dandan_ops")
-    try:
-        elementwise_contract = torch.ops.dandan_ops.elementwise_contract_version()
-    except AttributeError as exc:
-        raise ImportError("stale dandan_ops binary: rebuild for elementwise contract version 1") from exc
-    if elementwise_contract != 1:
-        raise ImportError(f"incompatible elementwise contract {elementwise_contract}; rebuild dandan_ops")
+        raise ImportError("stale dandan_ops binary: rebuild for contract version 1") from exc
+    if contract != _CONTRACT_VERSION:
+        raise ImportError(f"incompatible dandan_ops contract {contract}; rebuild dandan_ops")
     _loaded = True
     return True
 

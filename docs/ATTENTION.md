@@ -19,7 +19,7 @@ online softmax。构建目标要求 SM80+；当前实机验证范围是 Windows 
 
 `backend="auto"` 按支持条件选择；`cuda` 严格调用自研 kernel；`torch` 强制参考路径。
 未命中自研 dtype/dimension 的 fallback 不代表对应模型已经完成接入或获得自研加速。
-加载的扩展需提供 `attention_contract_version()==1`；旧扩展需重新构建。
+加载的扩展需提供 `dandan_ops_contract_version()==1`；旧扩展需重新构建。
 
 公共选项：
 
@@ -161,3 +161,32 @@ compute-sanitizer --tool racecheck --report-api-errors explicit --kernel-name kn
 Benchmark 使用重复输入、warm cache、CUDA Graph GPU 时间，包含正常输出和 scratch 工作。
 排除 Python dispatch、prepare/update、capture、cache 写入和引擎调度；分页基线的 gather GPU
 工作计入时间。输出默认位于忽略的 `build/benchmarks/`，不会增加根目录 JSON。
+
+## DeepSeek V3.2 DSA
+
+- `dsa_indexer(q, k, weights, query_start=0, topk=2048)` 接收完成模型投影和位置变换的
+  Indexer Q `[B,Q,H,D]`、K `[B,K,D]` 和包含模型缩放的 head weights `[B,Q,H]`。CUDA BF16 输入用 Tensor Core
+  点积并累加到 FP32，再由 CUDA 合并 ReLU、加权求和和因果 mask。top-k 由 PyTorch 完成。
+  输出为 int32 逻辑 token ID   `[B,Q,min(topk,K)]`，可见 token 不足时填 -1。相同分数的位置顺序由 top-k 后端决定。
+- `sparse_mla_prefill(q, kv, indices, query_start=0, scale=None, backend="auto")` 接收
+  吸收 K 投影后的 Q `[B,Q,H,576]`、连续 KV `[B,K,576]`、索引 `[B,Q,topk]`，返回 `[B,Q,H,512]`。
+  每个 query 只访问截至 `query_start + query_offset` 的选中 token。
+- `sparse_mla_decode(q, kv, indices, block_tables, context_lens, scale=None, backend="auto")`
+  接收 Q `[B,H,576]`、分页 KV `[pages,page_size,576]`、索引 `[B,topk]`、页表 `[B,width]`
+  和长度 `[B]`，返回 `[B,H,512]`。索引、页表和长度使用 int32，长度包含已写入 KV 的当前 token。
+  CUDA 按逻辑 token ID 查页表并直接读页，使用 split-K 归约长索引列表。
+
+Q 和 KV 的最后一维均为 512 latent + 64 RoPE。只有 latent 参与 V 加权，返回的 512 维结果
+由调用方应用 V 和输出投影。默认 scale 为原始 QK 维度的 `192**-0.5`，使用 YaRN 时由调用方
+传入模型的实际 scale。索引列表最多 2048 项，调用方应传入每条 query 唯一的 token ID。
+负数、越过因果边界的 ID 和非法物理页会跳过。没有有效位置时输出为零。
+
+两个 Sparse MLA 入口均提供 BF16 CUDA 推理路径与 PyTorch 参考路径。满足对齐与形状条件时，
+CUDA 每个 block 用共享内存复用 KV tile，16 个 query heads 共享一次 KV 加载，QK/PV 使用
+BF16 Tensor Core，online softmax 和 split-K 合并使用 FP32。小 head 数、小 top-k 或
+未对齐的输入保留标量 CUDA 路径。CUDA 的 Tensor Core PV 将 tile 内 softmax 权重舍入为 BF16
+后参与乘法，因此和 PyTorch FP32 参考允许有舍入差异。
+
+模型负责投影、RoPE、缓存写入和调度。项目尚未支持官方 FP8 Indexer/KV 格式，完整
+DeepSeek V3.2 模型也尚未验证。运行 `python -m benchmarks.bench_dsa` 可复现 Attention、
+Indexer 与组合路径的算子计时。

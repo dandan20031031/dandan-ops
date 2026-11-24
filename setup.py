@@ -57,9 +57,19 @@ if os.environ.get("DANDAN_BUILD_CUDA", "1") != "0" and torch.version.cuda is not
     driver_dirs = [str(p) for p in driver_candidates if (p / ("cuda.lib" if os.name == "nt" else "libcuda.so")).is_file()]
     ext_modules.append(CUDAExtension(
         name="dandan_ops._C",
-        sources=[str(Path("dandan_ops/csrc") / name) for name in ("operators.cu", "hgemm.cu", "hgemm_tma.cu", "flash_inference.cu", "elementwise.cu")],
+        sources=[
+            "dandan_ops/csrc/bindings.cpp",
+            "dandan_ops/csrc/gemm/device/gemm_aten.cpp",
+            "dandan_ops/csrc/gemm/device/hgemm.cu",
+            "dandan_ops/csrc/gemm/device/hgemm_sm120.cu",
+            "dandan_ops/csrc/gemm/device/grouped_gemm.cu",
+            "dandan_ops/csrc/attention/device/flash_inference.cu",
+            "dandan_ops/csrc/attention/device/sparse_mla.cu",
+            "dandan_ops/csrc/elementwise/device/elementwise_fp32.cu",
+            "dandan_ops/csrc/elementwise/device/elementwise_lowp.cu",
+        ],
         libraries=["cuda"],
-        include_dirs=[str(root)],
+        include_dirs=[str(root / "include")],
         library_dirs=driver_dirs[:1],
         extra_compile_args={
             "cxx": ["/O2", "/std:c++17", "/utf-8"] if os.name == "nt" else ["-O3", "-std=c++17"],
@@ -70,7 +80,7 @@ if os.environ.get("DANDAN_BUILD_CUDA", "1") != "0" and torch.version.cuda is not
 setup(
     name="dandan-ops",
     version="0.1.0",
-    description="Inference CUDA operators: FP16 GEMM, W4A16 INT4 and GQA attention for PyTorch",
+    description="Inference CUDA operators: BF16/FP16 GEMM, BF16 MoE and GQA attention for PyTorch",
     long_description=(root / "README.md").read_text(encoding="utf-8"),
     long_description_content_type="text/markdown",
     license="MIT",

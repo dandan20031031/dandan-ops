@@ -17,5 +17,5 @@ $env:PATH="$(Join-Path $EngineRoot '.venv\Scripts');$(Join-Path $cuda 'bin');$en
 # setup.py initializes the full VS2022 environment, not just -ccbin.
 & $python -m pip install -e $opsRoot --no-build-isolation --no-deps
 if ($LASTEXITCODE -ne 0) { throw 'dandan_ops build/install failed' }
-& $python -c "import torch,dandan_ops; print('torch:',torch.__version__); print('W4A16 contract:',torch.ops.dandan_ops.w4a16_contract_version())"
+& $python -c "import torch,dandan_ops; print('torch:',torch.__version__); print('contract:',torch.ops.dandan_ops.dandan_ops_contract_version())"
 if ($LASTEXITCODE -ne 0) { throw 'dandan_ops import failed' }

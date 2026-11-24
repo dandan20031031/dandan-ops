@@ -3,7 +3,7 @@
 [![CPU tests](https://github.com/dandan20031031/dandan-ops/actions/workflows/tests.yml/badge.svg)](https://github.com/dandan20031031/dandan-ops/actions/workflows/tests.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-面向模型推理的 PyTorch CUDA 算子库：FP16 GEMM、W4A16 INT4 Linear、GQA Attention，
+面向模型推理的 PyTorch CUDA 算子库：BF16/FP16 GEMM、BF16 MoE、GQA Attention，
 以及 Norm/Softmax。将实验 kernel 封装为可安装、可调用、可验证的算子，保留显式后端选择、
 数值约定和可复核的性能数据。
 
@@ -15,14 +15,14 @@ CUDA Toolkit 12.8，Visual Studio 2022 MSVC 14.44。** Linux 和其他 GPU 尚�
 
 | 功能 | 实现与边界 |
 |---|---|
-| FP16 GEMM | `mma.sync` / `ldmatrix` / `cp.async`，尾块屏蔽；原生 Linear `[N,K]` 权重布局 |
-| TMA GEMM | TMA + mbarrier 流水线，FP32 累加、FP16 直接写回；当前验证 SM120 |
-| W4A16 Linear | INT4 packed 权重，group size 64，FP16 激活；GEMV、小 batch 和 Tensor Core 路径 |
+| BF16/FP16 GEMM | `mma.sync` / `ldmatrix` / `cp.async`，尾块屏蔽；原生 Linear `[N,K]` 权重布局 |
+| TMA GEMM | TMA + mbarrier 流水线，FP32 累加、按输入 dtype 写回；当前验证 SM120 |
+| BF16 MoE | Grouped GEMM、SwiGLU 专家 FFN、top-k 路由打包及 FP32 加权汇总 |
 | Attention | FP16/BF16、D64/128/256、GQA；dense、packed 变长 prefill、直接读取分页 KV 的 decode；causal/滑窗/softcap |
 | Norm / Softmax | FP16/BF16/FP32 RMSNorm，FP32 LayerNorm/Softmax；梯度需求回退 PyTorch |
 | 融合小算子 | FP16/BF16 残差 + RMSNorm、SiLU × Mul；明确舍入约定，不修改输入 |
 | 后端选择 | `auto` + 显式后端；98 条离线路由严格匹配设备、版本和精确形状 |
-| 可选引擎适配 | myvllm INT4 格式转换、投影替换、CUDA Graph decode 元数据缓冲复用 |
+| 可选引擎适配 | myvllm CUDA Graph decode 元数据缓冲复用 |
 
 Attention 新增独立分页 decode 接口，读取物理 KV 页；KV 分配、写入和请求归属继续由引擎负责。
 变长 prefill 使用 packed 布局。三种接口与 Graph metadata 更新约定见 [Attention 接入说明](docs/ATTENTION.md)。
@@ -55,7 +55,8 @@ python -m pytest -q
 
 `setup.py` 会初始化 VS2022 x64 环境。可用 `DANDAN_CUDA_HOME` 指定 Toolkit，
 用 `DANDAN_CUDA_DRIVER_LIB` 指定包含 `cuda.lib` 的目录；默认会查找已安装 Toolkit。
-当前 TMA 源码构建按 SM120 验证，其他架构需要单独编译与验证。
+构建时可用 `TORCH_CUDA_ARCH_LIST` 指定目标，例如 `8.0;9.0;12.0`。
+现有 TMA 后端的运行时范围仍为 SM120；不同架构的构建和实机验证见 [架构扩展](docs/DEVELOPMENT.md#架构扩展)。
 已有本地 myvllm 工具链时，也可运行 `scripts/build_for_myvllm.ps1 -EngineRoot ../myvllm`。
 
 ### CPU / reference 开发
@@ -77,26 +78,32 @@ import torch
 import dandan_ops as ops
 
 device = 'cuda' if torch.cuda.is_available() else 'cpu'
-x = torch.randn(8, 1024, device=device, dtype=torch.float16)
-weight = torch.randn(2048, 1024, device=device, dtype=torch.float16)
+x = torch.randn(8, 1024, device=device, dtype=torch.bfloat16)
+weight = torch.randn(2048, 1024, device=device, dtype=torch.bfloat16)
 
 # Linear 原生布局：x=[M,K]，weight=[N,K]，输出=[M,N]。
 y = ops.gemm(x, weight, weight_transposed=True, backend='auto')
 print(ops.gemm_execution_info(x, weight, weight_transposed=True))
 
-# 一次量化、保留 packed 权重；forward 不缓存完整反量化权重。
-linear = ops.QuantizedLinear.from_float(weight, group_size=64)
-y_int4 = linear(x)
-print(linear.execution_info(x))
 ```
 
-W4A16 保存 unsigned INT4（int32 内低 nibble 优先）、每组 scale/zero。
-FP16 路径先把反量化权重舍入到 FP16，再做 FP32 累加；不同 kernel 的归约顺序可以不同，
-不承诺逐位相等。量化损失与 kernel 计算误差在测试中分开衡量。
+```python
+# Grouped GEMM 输入按专家连续存放。这里每个专家处理 4 行。
+expert_weight = torch.randn(2, 2048, 1024, device=device, dtype=x.dtype)
+offsets = torch.tensor([0, 4, 8], device=device, dtype=torch.int32)
+grouped = ops.grouped_gemm(x, expert_weight, offsets)
+
+# BF16 SwiGLU MoE，接收上游 top-k 专家 ID 和路由权重。
+gate_up = torch.randn(2, 1024, 1024, device=device, dtype=x.dtype)
+down = torch.randn(2, 1024, 512, device=device, dtype=x.dtype)
+ids = torch.tensor([[0, 1]] * x.shape[0], device=device)
+scores = torch.full(ids.shape, 0.5, device=device)
+moe_output = ops.moe_ffn(x, gate_up, down, ids, scores)
+```
 
 ```python
-q = torch.randn(1, 16, 128, 128, device='cuda', dtype=torch.float16)
-k = torch.randn(1, 8, 128, 128, device='cuda', dtype=torch.float16)
+q = torch.randn(1, 16, 128, 128, device='cuda', dtype=torch.bfloat16)
+k = torch.randn(1, 8, 128, 128, device='cuda', dtype=torch.bfloat16)
 v = torch.randn_like(k)
 out = ops.flash_attention(q, k, v, causal=True, backend='auto')
 
@@ -130,10 +137,9 @@ activated = ops.silu_and_mul(normalized, summed)
 应直接使用其原生 runtime，库会拒绝重复安装旧版适配器，相应旧接口集成测试会跳过。
 
 ```python
-from dandan_ops.integrations.myvllm import install_int4_projections
 from dandan_ops.integrations.myvllm_decode import install_buffered_decode
 
-# runner.model 已加载并完成 INT4 投影替换，Graph 尚未捕获。
+# runner.model 已加载，Graph 尚未捕获。
 runtime = runner.create_batch_runtime(use_cuda_graph=True)
 executor = install_buffered_decode(runtime)
 try:
@@ -143,15 +149,14 @@ finally:
     executor.close()
 ```
 
-INT4 适配器将引擎 signed INT4/group128 转为库的 affine unsigned INT4/group64，
-转换保持反量化权重逐元素一致。缓冲适配器按 bucket 复用 pinned CPU/GPU slab，
+缓冲适配器按 bucket 复用 pinned CPU/GPU slab，
 每步一次 H2D 上传元数据，保留引擎采样与调度；要求单 CPU 执行线程、单 CUDA stream。
 安装、scratch 所有权和关闭恢复约定见 [接入说明](docs/DEVELOPMENT.md#可选-decode-元数据缓冲适配)。
 
 ## 性能与验证
 
 实测区分单算子、完整 forward 和实际生成循环，不把 microbenchmark 倍率当成端到端收益。
-真实 Qwen3-0.6B、相同 INT4 后端、CUDA Graph 下，元数据缓冲复用的 decode step 延迟：
+历史 Qwen3-0.6B 实验使用相同的 FP16/INT4 推理后端，记录了 CUDA Graph 元数据缓冲复用的 decode step 延迟：
 
 | Batch | 原生元数据 | 缓冲复用 |
 |---:|---:|---:|
@@ -178,7 +183,7 @@ prefill 与三步缓存 decode。构建和 wheel 验证命令见 [贡献说明](
 
 ## 文件保留原则
 
-`dandan_ops/`、`kernels/`、安装配置和许可证是功能与构建所需文件。
+`dandan_ops/`、`include/`、安装配置和许可证是功能与构建所需文件。
 `tests/` 是长期回归测试，负责防止后续修改重新引入数值、Graph 和内存边界问题；
 `benchmarks/` 与 `scripts/` 用于校准和复现，运行库不导入它们。
 源码安装包不包含测试、benchmark、历史报告或开发文档。
@@ -199,15 +204,17 @@ prefill 与三步缓存 decode。构建和 wheel 验证命令见 [贡献说明](
 ```text
 dandan-ops/
 ├── dandan_ops/              Python 运行库
-│   ├── csrc/                算子注册、校验与 CUDA launcher
+│   ├── csrc/                扩展入口和各算子族的 device launcher
 │   ├── integrations/        可选引擎适配
 │   ├── profiles/            运行时后端路由表
 │   ├── functional.py        函数接口
 │   ├── attention.py         dense / packed / paged Attention 与 metadata plan
 │   ├── elementwise.py       Norm、Softmax 与融合小算子
 │   ├── quantization.py      INT4 格式与量化
-│   └── quantized_linear.py  W4A16 Linear
-├── kernels/                 CUDA kernel 实现
+│   └── moe.py               BF16 Grouped GEMM 与 MoE FFN
+├── include/dandan_ops/      CUDA kernel 实现
+│   ├── arch/                架构原语（mma / cp.async / TMA / mbarrier）
+│   └── detail/              共用数值约定
 ├── benchmarks/              benchmark 脚本
 │   └── results/             6 份支撑当前结论的原始报告
 ├── tests/                   数值、边界与可选引擎集成测试
@@ -221,6 +228,7 @@ dandan-ops/
 
 从仓库根目录通过 `python -m benchmarks.bench_qwen3_gemm ...` 运行基准；
 各入口见 [基准说明](docs/BENCHMARKS.md)。
+新增架构或 kernel 路径见 [架构扩展](docs/DEVELOPMENT.md#架构扩展)。
 
 欢迎带上 GPU、PyTorch/CUDA 版本、shape、后端与最小复现提交 Issue 或 Pull Request。
 贡献方式见 [CONTRIBUTING.md](CONTRIBUTING.md)。

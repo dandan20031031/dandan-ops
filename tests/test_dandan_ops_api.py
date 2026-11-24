@@ -22,21 +22,3 @@ def test_int4_pack_roundtrip_partial_k():
     restored = dandan_ops.dequantize_int4(packed, scales, zeros, 65, 64)
     assert restored.shape == weight.shape
     assert torch.max((restored - weight).abs()) <= scales.max() + 1e-5
-
-
-def test_quantized_linear_cpu():
-    weight = torch.randn(7, 65, dtype=torch.float32)
-    bias = torch.randn(7, dtype=torch.float32)
-    layer = dandan_ops.QuantizedLinear.from_float(weight, bias, group_size=64)
-    x = torch.randn(4, 65, dtype=torch.float16)
-    actual = layer(x)
-    reference = x.float() @ dandan_ops.dequantize_int4(
-        layer.packed_weight, layer.scales, layer.zeros, 65, 64
-    ).half().float().t()
-    reference = reference.half() + bias.half()
-    torch.testing.assert_close(actual, reference, atol=0, rtol=0)
-    functional = dandan_ops.quantized_linear(
-        x, layer.packed_weight, layer.scales, layer.zeros,
-        in_features=65, group_size=64, bias=bias,
-    )
-    torch.testing.assert_close(functional, actual)

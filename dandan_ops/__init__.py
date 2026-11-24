@@ -14,11 +14,13 @@ from .functional import (
     elementwise_execution_info,
 )
 from .quantization import quantize_int4, dequantize_int4, pack_int4, unpack_int4
-from .quantized_linear import QuantizedLinear, quantized_linear
+from .moe import grouped_gemm, moe_ffn
 from .attention import (flash_attention_varlen, paged_attention,
                         flash_attention_varlen_execution_info, paged_attention_execution_info,
                         prepare_varlen_attention, prepare_paged_attention,
                         VarlenAttentionPlan, PagedAttentionPlan)
+
+from .dsa import dsa_indexer, sparse_mla_prefill, sparse_mla_decode
 
 __all__ = [
     "gemm",
@@ -31,6 +33,9 @@ __all__ = [
     "flash_attention_execution_info",
     "flash_attention_varlen",
     "paged_attention",
+    "dsa_indexer",
+    "sparse_mla_prefill",
+    "sparse_mla_decode",
     "flash_attention_varlen_execution_info",
     "paged_attention_execution_info",
     "prepare_varlen_attention",
@@ -44,6 +49,6 @@ __all__ = [
     "dequantize_int4",
     "pack_int4",
     "unpack_int4",
-    "QuantizedLinear",
-    "quantized_linear",
+    "grouped_gemm",
+    "moe_ffn",
 ]

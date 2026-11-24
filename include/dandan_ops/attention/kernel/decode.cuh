@@ -1,37 +1,59 @@
 #pragma once
-#include "flash_tensorcore_inference.cuh"
+#include <cstdint>
+#include <math.h>
+
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <dandan_ops/detail/numeric.h>
 
 namespace dandan_flash {
+
+using dandan_ops::detail::as_float;
+using dandan_ops::detail::from_float;
 // Split KV into 256-token chunks. Four warps scan disjoint tokens and
 // combine FP32 online-softmax states without materializing scores.
-template<typename T, int D, bool PAGED>
+template<typename T, int D, bool PAGED, int QK = D, bool INDEXED = false>
 __global__ void decode(const T* q, const T* k, const T* v, T* out, float* scratch,
     int Hq, int Hkv, int K, int visible, int splits, float scale, int window,
     float softcap, const int* tables, const int* lengths, int width, int block_size,
-    int num_blocks) {
+    int num_blocks, const int* indices = nullptr, int topk = 0,
+    int queries = 1, int query_start = 0) {
     constexpr int CHUNK = 256, R = D / 32;
     const int row = blockIdx.x, split = blockIdx.y;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    const int hq = row % Hq, batch = row / Hq, hkv = hq / (Hq / Hkv);
+    constexpr int QR = QK / 32;
+    const int hq = row % Hq, query_row = row / Hq;
+    const int batch = INDEXED && !PAGED ? query_row / queries : query_row;
+    const int hkv = hq / (Hq / Hkv);
+    if constexpr (INDEXED && !PAGED) visible = query_start + query_row % queries + 1;
     if constexpr (PAGED) {
         visible = lengths[batch];
         if (visible < 0 || visible > K || visible > int64_t(width) * block_size) visible = 0;
     }
     const int lower = window > 0 ? max(0, visible - window) : 0;
-    const int begin = max(split * CHUNK, lower), end = min((split + 1) * CHUNK, visible);
-    float qf[R], acc[R] = {}, m = -INFINITY, l = 0.0f;
+    const int begin = INDEXED ? split * CHUNK : max(split * CHUNK, lower);
+    const int end = INDEXED ? (splits == 1 ? topk : min((split + 1) * CHUNK, topk))
+                            : min((split + 1) * CHUNK, visible);
+    float qf[QR], acc[R] = {}, m = -INFINITY, l = 0.0f;
     #pragma unroll
-    for (int i = 0; i < R; ++i) qf[i] = as_float(q[size_t(row) * D + lane + 32 * i]);
-    for (int token = begin + warp; token < end; token += 4) {
+    for (int i = 0; i < QR; ++i) qf[i] = as_float(q[size_t(row) * QK + lane + 32 * i]);
+    for (int slot = begin + warp; slot < end; slot += 4) {
+        int token = slot;
+        if constexpr (INDEXED) {
+            token = indices[size_t(query_row) * topk + slot];
+            if (token < 0 || token >= visible) continue;
+        }
         size_t base;
         if constexpr (PAGED) {
             const int page = tables[size_t(batch) * width + token / block_size];
             if (page < 0 || page >= num_blocks) continue;
-            base = ((size_t(page) * block_size + token % block_size) * Hkv + hkv) * D;
-        } else base = ((size_t(batch) * Hkv + hkv) * K + token) * D;
+            base = ((size_t(page) * block_size + token % block_size) * Hkv + hkv) * QK;
+        } else base = ((size_t(batch) * Hkv + hkv) * K + token) * QK;
         float score = 0.0f;
         #pragma unroll
-        for (int i = 0; i < R; ++i) score += qf[i] * as_float(k[base + lane + 32 * i]);
+        for (int i = 0; i < QR; ++i) score += qf[i] * as_float(k[base + lane + 32 * i]);
         #pragma unroll
         for (int offset = 16; offset; offset /= 2) score += __shfl_xor_sync(0xffffffff, score, offset);
         score *= scale;

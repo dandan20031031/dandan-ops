@@ -75,7 +75,8 @@ def run(args):
                 print(f"{name} {dtype_name} {shape}: graph cuda={graph['cuda']['median_us']:.2f}, "
                       f"torch={graph['torch']['median_us']:.2f} us", flush=True)
     root = Path(__file__).resolve().parents[1]
-    sources = ["dandan_ops/elementwise.py", "dandan_ops/csrc/elementwise.cu",
+    sources = ["dandan_ops/elementwise.py", "dandan_ops/csrc/elementwise/device/elementwise_lowp.cu",
+               "include/dandan_ops/elementwise/kernel/fused_lowp.cuh",
                "benchmarks/bench_elementwise.py"]
     report = {"gpu": torch.cuda.get_device_name(), "sm": torch.cuda.get_device_capability(),
               "torch": str(torch.__version__), "torch_cuda": torch.version.cuda,
@@ -90,7 +91,7 @@ def run(args):
 def main():
     parser = argparse.ArgumentParser(__doc__)
     parser.add_argument("--shapes", nargs="+", default=["1x1024", "8x1024", "32x4096"])
-    parser.add_argument("--dtypes", nargs="+", choices=["float16", "bfloat16"], default=["float16", "bfloat16"])
+    parser.add_argument("--dtypes", nargs="+", choices=["float16", "bfloat16"], default=["bfloat16", "float16"])
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--repeats", type=int, default=11)
     parser.add_argument("--batch", type=int, default=16)

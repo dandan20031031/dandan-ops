@@ -4,6 +4,30 @@
 [基准说明](BENCHMARKS.md)。本文件保留当前 API、数值与接入约定；逐轮实验日志已归档。
 新版 myvllm 已内置元数据缓冲和图内采样，使用其原生 runtime，旧适配器仅用于兼容旧接口。
 
+## 架构扩展
+
+原生代码按算子族分为 `gemm`、`attention` 和 `elementwise`，并共用两个跨族层。分层参考
+[CUTLASS 3.x 的 Device 和 Kernel 接口](https://github.com/NVIDIA/cutlass/blob/main/media/docs/cpp/gemm_api_3x.md)。
+
+| 层 | 位置 | 职责 |
+|---|---|---|
+| Python API 和分发 | `dandan_ops/functional.py`、`attention.py`、`elementwise.py`、`moe.py` | 根据 dtype、shape、设备和后端请求选择路径。GEMM 通过 `_dispatch.py` 读取与设备及工具链匹配的离线路由。 |
+| Device launcher | `dandan_ops/csrc/<算子族>/device/` | 注册 PyTorch 算子、校验输入，并在当前 CUDA stream 上启动 kernel。 |
+| Kernel | `include/dandan_ops/<算子族>/kernel/` | CUDA 线程映射、访存、同步、计算和写回。tile 形状、线程数和动态共享内存由 kernel 头内的配置结构体（`Sm80Tile`、`Sm120TmaGemm`）统一给出，launcher 只读取这些常量，不再手算或用宏。 |
+| 架构原语 | `include/dandan_ops/arch/` | ldmatrix、`mma.sync`、swizzle、cp.async、mbarrier、TMA 和 tensor map 描述符的唯一落点。`arch.h` 的 `DANDAN_ARCH_HAS_SM90_TMA` 是唯一判断指令可用性的地方，kernel 内部不再测试 `__CUDA_ARCH__`。 |
+| 数值约定 | `include/dandan_ops/detail/numeric.h` | FP32 到 FP16/BF16 的舍入、`as_float` 和寄存器内打包，避免各族各写一份转换。 |
+
+例如，BF16/FP16 GEMM 的通用 launcher 在 `gemm/device/hgemm.cu`，其
+`sm80_mma_pipeline.cuh` 以 SM80 为最低目标并复用 `arch/mma_sm80.cuh`。现有 SM120 TMA 路径由
+`gemm/device/hgemm_sm120.cu` 和 `sm120_tma_mma.cuh` 组成，后者的 TMA 描述符与 mbarrier 分别来自
+`arch/copy_sm120.cuh` 和 `arch/barrier.h`。kernel 头之间不互相 include：新增实现只依赖
+`arch/` 与 `detail/`，不会把某个算子族变成另一个族的依赖。
+
+给 H20 新增 WGMMA 时，在 `arch/` 增加 `mma_sm90.cuh` 承载 WGMMA/TMA 原语，在 GEMM 家族增加
+`sm90_wgmma.cuh` 的配置与 kernel body，再由 launcher 实例化并加入 `setup.py` 的编译单元。
+WGMMA 需要 `sm_90a` 编译目标，普通 `9.0` 目标适用于现有通用 kernel 的构建。
+先用现有正确性用例及同卡基准验证，再将适用形状加入自动分发。
+
 ## 常用算子补充评估
 
 2026-10-29 按当前公开 API、myvllm 的实际调用和维护成本评估。下表属于待实现范围，
@@ -18,8 +42,7 @@
 | P2 | FP16/BF16 LayerNorm：扩展非 RMSNorm 模型的低精度快速路径 | 中；沿用稳定的方差计算和统一 backend 接口 | 大均值小方差、尾块、FP32 统计、梯度回退；当前 Qwen 主路径优先级低于前三项 |
 
 Embedding 可以继续使用 PyTorch；确认完整调用中的瓶颈后再考虑独立 kernel。
-Top-k/top-p 随机采样涉及 RNG、分布正确性与 Graph 状态管理，MoE/grouped GEMM、
-DeltaNet/因果卷积涉及额外模型与状态契约，暂不为扩充数量而加入。
+Top-k/top-p 随机采样涉及 RNG、分布正确性与 Graph 状态管理，DeltaNet/因果卷积涉及额外模型与状态契约。
 零中心/门控 RMSNorm 或 GELU 融合只在目标模型确有调用时增加；避免把模型变体都塞进默认接口。
 
 对照成熟推理库：[FlashInfer RoPE](https://docs.flashinfer.ai/api/rope.html)、
@@ -33,8 +56,8 @@ DeltaNet/因果卷积涉及额外模型与状态契约，暂不为扩充数量�
 import torch
 import dandan_ops as ops
 
-x = torch.randn(128, 4096, device="cuda", dtype=torch.float16)
-weight = torch.randn(4096, 4096, device="cuda", dtype=torch.float16)
+x = torch.randn(128, 4096, device="cuda", dtype=torch.bfloat16)
+weight = torch.randn(4096, 4096, device="cuda", dtype=torch.bfloat16)
 
 # 推荐 Linear 权重布局：weight=[N,K]，无需每次转置/拷贝
 out = ops.gemm(x, weight, weight_transposed=True)
@@ -47,9 +70,9 @@ v10 = ops.gemm(x, weight, weight_transposed=True, backend="tma")
 reference = ops.gemm(x, weight, weight_transposed=True, backend="torch")
 ```
 
-返回 `[M,N]` FP16。`weight_transposed=True` 指传入 B 的转置，即 Linear 原生的 `[N,K]` 存储。
-`backend="auto"`：CPU/其他 dtype/需要 autograd 时回退 PyTorch。CUDA FP16 推理优先匹配离线
-性能表：GPU 型号、SM、PyTorch/CUDA 版本、精确 M/N/K，以及连续 `[M,K]` / `[N,K]` 布局。
+返回 `[M,N]`，dtype 与输入一致。`weight_transposed=True` 指传入 B 的转置，即 Linear 原生的 `[N,K]` 存储。
+`backend="auto"`：CPU/其他 dtype/需要 autograd 时回退 PyTorch。CUDA 低精度推理优先匹配同 dtype 的离线性能表。
+匹配条件包括 GPU 型号、SM、PyTorch/CUDA 版本、精确 M/N/K，以及连续 `[M,K]` / `[N,K]` 布局。
 匹配时可选择 PyTorch/cuBLAS、V8 或 TMA；未命中时保留原有规则：SM120 且
 `M%128=0, N%64=0, K%64=0` 选 V10 TMA，其余选 V8 衍生流水线。
 显式 `cuda/tma` 不支持当前配置时会报错，不静默换后端。
@@ -60,10 +83,10 @@ print(ops.gemm_execution_info(x, weight, weight_transposed=True))
 ```
 
 - V8 衍生版保留原 128B swizzle、ldmatrix fragment 映射、mma.sync.m16n8k16、
-  FP32 累加和两级 cp.async。新增尾块屏蔽和 FP16 epilogue；`M<=32` 时 warp 沿 N 方向划分，
+  FP32 累加和两级 cp.async。新增尾块屏蔽和 BF16/FP16 epilogue；`M<=32` 时 warp 沿 N 方向划分，
   改善 decode/小 prefill 的利用率。原版大 tile 是 128×64×64。
 - V10 从原 `hgemm_v10_tma.cu` 提取，保留 TMA、mbarrier、L2 superblock 和 FP32 累加，
-  现在 epilogue 直接写 FP16，去掉完整 FP32 输出缓冲区和独立转换 kernel。
+  现在 epilogue 直接按输入 dtype 写回，去掉完整 FP32 输出缓冲区和独立转换 kernel。
 - 当前没有 split-K、bias/activation epilogue 融合，也没有承诺超过 cuBLAS。
 
 ## Inference Attention
@@ -86,63 +109,25 @@ KV 写入、分配、所有权和 stream 顺序由引擎负责。尚未实现分
 
 完整 shape、数值契约、调用示例、Graph 生命周期和接入边界见 [Attention 接口](ATTENTION.md)。
 
-## INT4 QuantizedLinear
+## BF16 Grouped GEMM 与 MoE FFN
 
-```python
-layer = ops.QuantizedLinear.from_float(weight, group_size=64)
-# 已测 Qwen3 小 batch -> small；未命中 profile 时保留 GEMV/Tensor Core 默认规则
-single = layer(x[:1])
-batch = layer(x)
+`grouped_gemm(x, weight, expert_offsets)` 使用 BF16 `x[T,K]`、`weight[E,N,K]`
+和同设备的 int32 `expert_offsets[E+1]`。偏移从 0 开始，到 T 结束，允许重复值表示空专家。
+输出为 BF16 `[T,N]`。CUDA 后端使用 SM80+ Tensor Core，以 FP32 累加后写回 BF16。
 
-# 同一个量化状态可对比后端
-layer.backend = "naive"       # 旧朴素 CUDA GEMM（仅作对照）
-old = layer(x)
-layer.backend = "tensorcore"  # 强制新融合路径，含 M=1
-new = layer(x)
-layer.backend = "small"       # 强制 M<=8 的 warp 归约路径
-small = layer(x[:8])
-layer.backend = "reference"   # FP32 反量化 + matmul
-ref = layer(x)
-layer.backend = "auto"
-```
+CUDA 调度将各专家的输出 tile 数做前缀和，再让每个 CTA 按 grid stride 处理全局 tile。
+CTA 通过行 tile 前缀和定位专家。完整行块使用 `32 × 64 × 64` tile，剩余不超过 16 行时
+使用 `16 × 64 × 64` tile，两者复用普通 GEMM 的流水线。
+偏移值在设备上校验，CUDA 违规输入触发异步设备断言。CUDA Graph replay 可在固定形状和
+地址下使用更新后的偏移。PyTorch 后端提供逐专家参考与 autograd。
 
-量化方案：沿 K 按 64 个元素分组、包含零的 min/max 仿射量化、`q=round(w/scale+zero)`，
-限制到 `[0,15]`。每个 int32 从低 nibble 开始存 8 个 unsigned INT4。
+`moe_ffn(x, gate_up_weight, down_weight, expert_ids, routing_weights)` 接收 BF16
+`x[T,K]`、`gate_up_weight[E,2H,K]`、`down_weight[E,K,H]`，以及 `[T,top_k]`
+专家 ID 和路由权重。ID 可为 int32/int64，必须在 `[0,E)`。算子按专家打包输入，
+执行两次 Grouped GEMM，中间应用 SwiGLU，最后恢复 token 顺序并以 FP32 加权求和，
+返回 BF16 `[T,K]`。调用方负责专家选择及路由权重归一化。
 
-```text
-packed_weight: [N, ceil(K/8)] int32
-scales:        [N, ceil(K/group_size)] float32
-zeros:         [N, ceil(K/group_size)] int32
-```
-
-底层接口：
-
-```python
-q, scales, zeros = ops.quantize_int4(weight, group_size=64)
-packed = ops.pack_int4(q)
-unpacked = ops.unpack_int4(packed, original_k=weight.shape[1])
-restored = ops.dequantize_int4(packed, scales, zeros, weight.shape[1], 64)
-out = ops.quantized_linear(x, packed, scales, zeros,
-                          in_features=weight.shape[1], group_size=64)
-```
-
-融合 W4A16 在 kernel 内解包当前 tile、用 FP32 scale/zero 反量化并转 FP16，写入原 swizzle
-shared 布局，随后执行原 ldmatrix/MMA 核心。只保留 packed 权重，不创建完整的 FP16 权重矩阵。
-激活通过 cp.async 加载，量化权重使用寄存器解包后写入双缓冲 shared memory。
-CUDA 快速路径要求 FP16 激活、group_size=64；CPU/FP32/BF16/其他分组走 reference。
-新增 `small` kernel：一个 warp 负责一个输出列，lane 按连续 packed word 读取，
-复用每次解包的权重至 M<=8 个激活行；8 lane 共享 scale/zero，激活支持 16B 向量加载，
-只做 warp shuffle 归约。尾块及未对齐输入有屏蔽/标量路径。
-M=1 保留原 256-thread GEMV 的加法归约树；已测输入与旧 GEMV 逐位一致，避免改变
-单请求模型 decode 的舍入结果。M=2..8 使用跨行复用的独立归约路径，以 FP32 oracle 对拍。
-`auto` 和严格 `cuda` 均可依据实测表在 packed kernels 间选择，`cuda` 不允许回退 reference。
-显式 `gemv`、`small`、`tensorcore`、`naive` 保留强制路径；`execution_info(x)` 可查看实际调用。
-
-**数值约定**：当前所有 FP16 W4A16 路径（small、GEMV、Tensor Core、naive、reference）
-均在乘法前把反量化权重舍入到 FP16，再以 FP32 乘加。归约顺序可以不同，不承诺逐位相等。
-BF16/FP32 输入的 reference 使用 FP32 反量化权重。
-量化损失（相对原始权重）和 kernel 计算误差（相对相同量化状态）也应分开评估。
-Bias 保持现有行为：乘法结果先转输入 dtype，再做 bias 加法。
+`quantize_int4`、`dequantize_int4`、`pack_int4` 和 `unpack_int4` 仍可用于独立权重处理。
 
 ## Norm/Softmax 与融合小算子
 
@@ -206,9 +191,7 @@ FP32 RMSNorm view is cloned to obtain 16-byte alignment. Low-precision kernels
 accept offset views and use scalar access when vector alignment is unavailable.
 Public Norm wrappers flatten leading dimensions and restore the original shape.
 
-`gemm_execution_info`, `flash_attention_execution_info` and
-`QuantizedLinear.execution_info` also expose `input_copies`. Quantized reports
-retain the old `fallback_reason` field and add `reason` for consistency.
+`gemm_execution_info` and `flash_attention_execution_info` also expose `input_copies`.
 All diagnostics inspect metadata only and do not scan tensor values or time
 kernels. CUDA Graph capture is covered; this does not imply `torch.compile`
 or FakeTensor support.

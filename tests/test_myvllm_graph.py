@@ -13,7 +13,6 @@ import pytest
 import torch
 
 import dandan_ops as ops
-from dandan_ops.integrations.myvllm import install_int4_projections
 
 
 _LIBRARY_ROOT = Path(ops.__file__).resolve().parents[1]
@@ -23,7 +22,6 @@ if not (_ENGINE_ROOT / "mini_engine").is_dir():
 sys.path.insert(0, str(_ENGINE_ROOT))
 sys.path.insert(0, str(_LIBRARY_ROOT))
 
-from mini_engine.config import QuantConfig
 from mini_engine.engine.cuda_graph import DecodeGraphBucket
 from mini_engine.model import NativeQwen3, Qwen3Config
 
@@ -62,23 +60,15 @@ def _assert_all_live_kv_equal(actual, expected, live_pages):
 
 
 @pytest.mark.parametrize("batch_size", [1, 2, 4, 8])
-@pytest.mark.parametrize("quantized", [False, True], ids=["fp16", "int4"])
 @torch.inference_mode()
-def test_myvllm_decode_graph_preserves_live_kv(graph_cuda, batch_size, quantized):
+def test_myvllm_decode_graph_preserves_live_kv(graph_cuda, batch_size):
     torch.manual_seed(107)
-    # D=128 with true GQA and two layers; every projection K is compatible
-    # with the adapter's source group_size=128 and target group_size=64.
+    # D=128 with true GQA and two layers.
     cfg = Qwen3Config(71, 128, 256, 2, 4, 2, 128,
                       max_position_embeddings=64)
     model = NativeQwen3(cfg, prefill_backend="math", decode_backend="cuda",
                         data_backend="cuda", elementwise_backend="cuda")
     model.cuda().half().eval()
-    if quantized:
-        report = install_int4_projections(
-            model, QuantConfig("int4", activation_dtype="fp16", group_size=128)
-        )
-        assert len(report["replaced_layers"]) == 14
-        assert report["accelerated_quant_gemm"]
 
     block_size, max_blocks = 4, 3
     # Even-numbered pages are live, with noncontiguous pages in each request

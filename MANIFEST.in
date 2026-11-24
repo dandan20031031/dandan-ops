@@ -1,5 +1,5 @@
-recursive-include dandan_ops/csrc *.cu *.h
-recursive-include kernels *.cuh
+recursive-include dandan_ops/csrc *.cpp *.cu *.h
+recursive-include include/dandan_ops *.cuh *.h
 recursive-include dandan_ops/profiles *.json
 include README.md
 include LICENSE THIRD_PARTY_NOTICES.md

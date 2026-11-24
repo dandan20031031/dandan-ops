@@ -7,7 +7,8 @@
 #include <cmath>
 #include <climits>
 #include <limits>
-#include "../../kernels/attention_decode.cuh"
+#include <dandan_ops/attention/kernel/sm80_prefill.cuh>
+#include <dandan_ops/attention/kernel/decode.cuh>
 
 namespace {
 void check_inputs(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
@@ -158,7 +159,6 @@ at::Tensor paged_decode(const at::Tensor& q, const at::Tensor& k, const at::Tens
 } // namespace
 
 TORCH_LIBRARY_FRAGMENT(dandan_ops, m) {
-    m.def("attention_contract_version() -> int", []() -> int64_t { return 1; });
     m.def("flash_inference(Tensor q, Tensor k, Tensor v, int query_start, bool causal, float scale=0.08838834764831845, int window_size=-1, float softcap=0.) -> Tensor");
     m.def("flash_varlen(Tensor q, Tensor k, Tensor v, Tensor cu_q, Tensor cu_k, Tensor starts, int max_q, bool causal, float scale, int window_size=-1, float softcap=0.) -> Tensor");
     m.def("paged_decode(Tensor q, Tensor k, Tensor v, Tensor block_tables, Tensor context_lens, int max_context, float scale, int window_size=-1, float softcap=0.) -> Tensor");

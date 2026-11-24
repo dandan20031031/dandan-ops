@@ -72,8 +72,6 @@ def _route(q, k, v, backend, batches):
         reason = "CUDA attention index/grid range exceeded"
     elif not load_extension(required=backend == "cuda"):
         reason = "CUDA extension unavailable"
-    elif not hasattr(torch.ops.dandan_ops, "attention_contract_version") or torch.ops.dandan_ops.attention_contract_version() != 1:
-        reason = "stale CUDA extension; rebuild for attention contract version 1"
     if reason is not None and backend == "cuda":
         raise ValueError(reason)
     route = "cuda" if reason is None else "torch"

@@ -6,12 +6,11 @@ build or use this repository.
 
 | Library file | Experiment source |
 |---|---|
-| `kernels/hgemm_pipeline.cuh` | `hgemm/hgemm_v8_sm120_mmasync.cu` |
-| `kernels/hgemm_tma.cuh` | `hgemm/hgemm_v10_tma.cu` |
-| `kernels/flash_tensorcore_inference.cuh` | `flashAttention/flashattention_v2_1.cuh` |
-| `kernels/flashattention_v2_1.cuh` | Original D=64 attention experiment retained for reference |
+| `include/dandan_ops/gemm/kernel/sm80_mma_pipeline.cuh` | `hgemm/hgemm_v8_sm120_mmasync.cu` |
+| `include/dandan_ops/gemm/kernel/sm120_tma_mma.cuh` | `hgemm/hgemm_v10_tma.cu` |
+| `include/dandan_ops/attention/kernel/sm80_prefill.cuh` | `flashAttention/flashattention_v2_1.cuh` |
 | Other Norm/Softmax kernels | Corresponding versioned experiments, named in their filenames |
-| `dandan_ops/csrc/elementwise.cu` | Author's `myvllm/mini_engine/kernels/csrc/elementwise.cu`; source SHA256 retained in header |
+| `dandan_ops/csrc/elementwise/device/elementwise_lowp.cu` | Author's `myvllm/mini_engine/kernels/csrc/elementwise.cu`; source SHA256 retained in header |
 
 Low-precision RMSNorm, residual RMSNorm and SiLU multiplication were adapted
 from the author's myvllm engine, with independent registration and boundary

@@ -2,67 +2,27 @@
 // Inference adaptation of cuda_code/flashAttention/flashattention_v2_1.cuh.
 // Original SHA256: 49f11c12eb636ea2d23076b79a14b481814c6ca87a5aff760401d357330f6ae4
 // Keeps the original ldmatrix/MMA fragment mapping and online softmax.
-#include <cuda_runtime.h>
-#include <cuda_pipeline.h>
-#include <cuda_fp16.h>
-#include <cuda_bf16.h>
-#include <type_traits>
 #include <cstdint>
 #include <math.h>
 
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_pipeline.h>
+#include <cuda_runtime.h>
+
+#include <dandan_ops/arch/mma_sm80.cuh>
+#include <dandan_ops/arch/ptx.h>
+#include <dandan_ops/detail/numeric.h>
+
 namespace dandan_flash {
 
-__device__ __forceinline__ void ldmatrix_x4(
-    uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t address) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(address));
-}
-
-__device__ __forceinline__ void ldmatrix_x4_trans(
-    uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t address) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(address));
-}
-
-template<typename T>
-__device__ __forceinline__ void mma_m16n8k16(
-    float& d0, float& d1, float& d2, float& d3,
-    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
-    if constexpr (std::is_same<T, half>::value) {
-      asm volatile(
-        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-    } else {
-      asm volatile(
-        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-    }
-}
-
-__device__ __forceinline__ uint32_t shared_address(const void* p) {
-    return static_cast<uint32_t>(__cvta_generic_to_shared(p));
-}
-
-template<typename T> __device__ __forceinline__ T from_float(float value);
-template<> __device__ __forceinline__ half from_float<half>(float value) { return __float2half_rn(value); }
-template<> __device__ __forceinline__ __nv_bfloat16 from_float<__nv_bfloat16>(float value) { return __float2bfloat16_rn(value); }
-template<typename T> __device__ __forceinline__ float as_float(T value);
-template<> __device__ __forceinline__ float as_float<half>(half value) { return __half2float(value); }
-template<> __device__ __forceinline__ float as_float<__nv_bfloat16>(__nv_bfloat16 value) { return __bfloat162float(value); }
-
-template<typename T>
-__device__ __forceinline__ uint32_t pack_pair(float lo, float hi) {
-    if constexpr (std::is_same<T, half>::value)
-        return uint32_t(__half_as_ushort(__float2half_rn(lo))) |
-               (uint32_t(__half_as_ushort(__float2half_rn(hi))) << 16);
-    else
-        return uint32_t(__bfloat16_as_ushort(__float2bfloat16_rn(lo))) |
-               (uint32_t(__bfloat16_as_ushort(__float2bfloat16_rn(hi))) << 16);
-}
+using dandan_ops::arch::ldmatrix_x4;
+using dandan_ops::arch::ldmatrix_x4_trans;
+using dandan_ops::arch::mma_m16n8k16;
+using dandan_ops::arch::shared_address;
+using dandan_ops::detail::as_float;
+using dandan_ops::detail::from_float;
+using dandan_ops::detail::pack_pair;
 
 template<int Bc, int D, typename T>
 __device__ __forceinline__ void copy_kv(

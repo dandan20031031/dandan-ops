@@ -1,9 +1,4 @@
-"""Compare V8/V10 reuse and fused W4A16 with CUDA Graph replay timing.
-
-Prequantization is outside timing. All paths have their normal output
-allocation captured. Timings are per-call graph replay GPU latency, not Python
-API wall time or end-to-end serving latency. Inputs repeat (warm cache).
-"""
+"""Benchmark BF16/FP16 dense GEMM with warm-cache CUDA Graph replay."""
 import argparse
 import json
 import random
@@ -13,6 +8,7 @@ from pathlib import Path
 import torch
 import dandan_ops as ops
 from dandan_ops._extension import load_extension
+from dandan_ops.functional import _supports_tma
 
 
 def measure(paths, warmup, repeats, batch):
@@ -48,33 +44,23 @@ def measure(paths, warmup, repeats, batch):
 @torch.inference_mode()
 def run(m, n, k, args):
     torch.manual_seed(m + n + k)
-    x = torch.randn(m, k, dtype=torch.float16, device="cuda")
-    w = torch.randn(n, k, dtype=torch.float16, device="cuda")
-    layer = ops.QuantizedLinear.from_float(w)
-    packed, scales, zeros = layer.packed_weight, layer.scales, layer.zeros
-    dense_oracle = (x.float() @ w.float().t()).half()
-    restored = ops.dequantize_int4(packed, scales, zeros, k)
-    mma_oracle = (x.float() @ restored.half().float().t()).half()
+    dtype = getattr(torch, args.dtype)
+    tol = 1e-2 if dtype == torch.bfloat16 else 2e-3
+    x = torch.randn(m, k, dtype=dtype, device="cuda")
+    w = torch.randn(n, k, dtype=dtype, device="cuda")
+    expected = (x.float() @ w.float().t()).to(dtype)
     standard_b = w.t().contiguous()
     paths = {
-        "torch_fp16": lambda: x @ w.t(),
+        "torch": lambda: x @ w.t(),
         "hgemm_v8_weight_NK": lambda: ops.gemm(x, w, weight_transposed=True, backend="cuda"),
         "hgemm_v8_input_KN_with_copy": lambda: ops.gemm(x, standard_b, backend="cuda"),
-        "w4a16_auto": lambda: layer(x),
-        "w4a16_old_naive": lambda: ops.quantized_linear(x, packed, scales, zeros,
-                            in_features=k, backend="naive"),
     }
-    if m % 128 == 0 and n % 64 == 0 and k % 64 == 0:
+    if _supports_tma(x, w):
         paths["hgemm_v10_tma_weight_NK"] = lambda: ops.gemm(x, w, weight_transposed=True, backend="tma")
     errors = {}
     for name, fn in paths.items():
         actual = fn()
-        if name.startswith("hgemm") or name == "torch_fp16":
-            expected = dense_oracle
-        else:
-            expected = mma_oracle
-        # Scale input norms so an absolute tolerance remains meaningful over long K.
-        torch.testing.assert_close(actual, expected, atol=2e-3, rtol=2e-3)
+        torch.testing.assert_close(actual, expected, atol=tol, rtol=tol)
         errors[name] = {"max_abs": (actual.float() - expected.float()).abs().max().item(),
                        "relative_l2": ((actual.float() - expected.float()).norm()
                                         / expected.float().norm()).item()}
@@ -82,13 +68,7 @@ def run(m, n, k, args):
     for name, fn in paths.items():
         # Validate again after warmup and capture.
         assert torch.isfinite(fn()).all(), name
-    old = timing["w4a16_old_naive"]["median_us"]
-    new = timing["w4a16_auto"]["median_us"]
-    result = {"shape_MNK": [m, n, k], "timing": timing, "errors": errors,
-              "old_over_new": old / new,
-              "fp16_weight_mib": w.numel() * 2 / 2**20,
-              "int4_state_mib": sum(t.numel() * t.element_size()
-                                      for t in (packed, scales, zeros)) / 2**20}
+    result = {"shape_MNK": [m, n, k], "timing": timing, "errors": errors}
     print(f"{m}x{n}x{k}: " + ", ".join(f"{name}={v['median_us']:.2f}us" for name,v in timing.items()), flush=True)
     return result
 
@@ -97,6 +77,7 @@ def main():
     parser = argparse.ArgumentParser(__doc__)
     parser.add_argument("--shapes", nargs="+", default=["1x4096x4096", "8x4096x4096",
         "32x4096x4096", "128x4096x4096", "512x4096x4096"])
+    parser.add_argument("--dtype", choices=("bfloat16", "float16"), default="bfloat16")
     parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--repeats", type=int, default=21)
     parser.add_argument("--batch", type=int, default=4)
@@ -107,6 +88,7 @@ def main():
     load_extension(required=True)
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = False
+    torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
     result = {"gpu": torch.cuda.get_device_name(), "sm": torch.cuda.get_device_capability(),
               "torch": torch.__version__, "torch_cuda": torch.version.cuda,
               "timing_mode": "CUDA Graph replay GPU latency per call; warm cache",

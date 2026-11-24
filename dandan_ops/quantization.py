@@ -1,4 +1,4 @@
-"""W4A16 quantization utilities used by QuantizedLinear.
+"""Affine INT4 quantization and packing utilities.
 
 The storage format is row-major [out_features, in_features]: eight unsigned
 INT4 values are packed into one int32 word. Scales and zero points are stored
@@ -19,8 +19,8 @@ def _check_weight(weight):
         raise TypeError("weight must be a Tensor")
     if weight.ndim != 2 or min(weight.shape) <= 0:
         raise ValueError("weight must be a non-empty [N, K] tensor")
-    if weight.dtype not in (torch.float16, torch.float32):
-        raise TypeError("weight must be float16 or float32")
+    if weight.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        raise TypeError("weight must be bfloat16, float16, or float32")
     if weight.device.type not in ("cpu", "cuda"):
         raise ValueError("weight must be on CPU or CUDA")
     if not bool(torch.isfinite(weight).all()):

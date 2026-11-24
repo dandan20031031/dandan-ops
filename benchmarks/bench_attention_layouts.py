@@ -60,8 +60,8 @@ def run(args):
                  "timing":measure(paths,args.warmup,args.repeats,args.batch),
                  "max_abs":float((actual.float()-expected.float()).abs().max())})
     root=Path(__file__).resolve().parents[1]
-    sources=["dandan_ops/attention.py","dandan_ops/csrc/flash_inference.cu",
-             "kernels/attention_decode.cuh","kernels/flash_tensorcore_inference.cuh"]
+    sources=["dandan_ops/attention.py","dandan_ops/csrc/attention/device/flash_inference.cu",
+             "include/dandan_ops/attention/kernel/decode.cuh","include/dandan_ops/attention/kernel/sm80_prefill.cuh"]
     report={"gpu":torch.cuda.get_device_name(),"sm":torch.cuda.get_device_capability(),
             "torch":str(torch.__version__),"torch_cuda":torch.version.cuda,"config":vars(args),
             "timing_mode":__doc__,"source_sha256":{s:hashlib.sha256((root/s).read_bytes()).hexdigest() for s in sources},
@@ -75,7 +75,7 @@ def run(args):
 def main():
     p=argparse.ArgumentParser(__doc__)
     p.add_argument("--D",type=int,choices=[64,128,256],default=256)
-    p.add_argument("--dtype",choices=["float16","bfloat16"],default="float16")
+    p.add_argument("--dtype",choices=["float16","bfloat16"],default="bfloat16")
     p.add_argument("--Hq",type=int,default=16);p.add_argument("--Hkv",type=int,default=4)
     p.add_argument("--warmup",type=int,default=5);p.add_argument("--repeats",type=int,default=21)
     p.add_argument("--batch",type=int,default=8)

@@ -119,8 +119,8 @@ def run(args):
               "timing_mode": "CUDA Graph GPU latency per call; repeated inputs/warm cache",
               "config": vars(args), "results": rows}
     root = Path(__file__).resolve().parents[1]
-    sources = ["dandan_ops/attention.py", "dandan_ops/csrc/flash_inference.cu",
-               "kernels/attention_decode.cuh", "kernels/flash_tensorcore_inference.cuh"]
+    sources = ["dandan_ops/attention.py", "dandan_ops/csrc/attention/device/flash_inference.cu",
+               "include/dandan_ops/attention/kernel/decode.cuh", "include/dandan_ops/attention/kernel/sm80_prefill.cuh"]
     report["source_sha256"] = {s: hashlib.sha256((root/s).read_bytes()).hexdigest() for s in sources}
     Path(args.json).parent.mkdir(parents=True, exist_ok=True)
     Path(args.json).write_text(json.dumps(report, indent=2), encoding="utf-8")
@@ -134,7 +134,7 @@ def main():
     p.add_argument("--Q", type=int, default=128)
     p.add_argument("--K", type=int, default=128)
     p.add_argument("--D", type=int, choices=[64,128,256], default=128)
-    p.add_argument("--dtype", choices=["float16","bfloat16"], default="float16")
+    p.add_argument("--dtype", choices=["float16","bfloat16"], default="bfloat16")
     p.add_argument("--window-size", type=int)
     p.add_argument("--shapes", nargs="+", help="QxK pairs, e.g. 128x128 1x4096")
     p.add_argument("--query-start", type=int)

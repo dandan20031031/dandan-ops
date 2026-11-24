@@ -21,9 +21,7 @@ if not (_ENGINE_ROOT / "mini_engine").is_dir():
 sys.path.insert(0, str(_ENGINE_ROOT))
 sys.path.insert(0, str(_LIBRARY_ROOT))
 
-from dandan_ops.integrations.myvllm import install_int4_projections
 from dandan_ops.integrations.myvllm_decode import install_buffered_decode
-from mini_engine.config import QuantConfig
 from mini_engine.engine.cuda_graph import DecodeGraphBucket
 from mini_engine.engine.request import GenerationRequest, RequestState
 from mini_engine.model import NativeQwen3, NativeQwen3Runner, Qwen3Config
@@ -52,17 +50,13 @@ def graph_cuda(monkeypatch):
     load_extension(required=True)
 
 
-def _model(quantized=False):
+def _model():
     torch.manual_seed(109)
     config = Qwen3Config(71, 128, 256, 2, 4, 2, 128,
                          max_position_embeddings=64)
     model = NativeQwen3(config, prefill_backend="math", decode_backend="cuda",
                         data_backend="cuda", elementwise_backend="cuda")
     model.cuda().half().eval()
-    if quantized:
-        install_int4_projections(
-            model, QuantConfig("int4", activation_dtype="fp16", group_size=128)
-        )
     return model
 
 
@@ -118,10 +112,9 @@ def _assert_requests_and_kv(reference, buffered, expected, actual):
 
 
 @pytest.mark.parametrize("batch_size", [1, 2, 4, 8])
-@pytest.mark.parametrize("quantized", [False, True], ids=["fp16", "int4"])
 @torch.inference_mode()
-def test_buffered_decode_matches_original_with_reordering(graph_cuda, batch_size, quantized):
-    model = _model(quantized)
+def test_buffered_decode_matches_original_with_reordering(graph_cuda, batch_size):
+    model = _model()
     # A single batch bucket ensures partial batches exercise scratch padding.
     reference = _runtime(model, batch_sizes=(batch_size,))
     buffered = _runtime(model, batch_sizes=(batch_size,))

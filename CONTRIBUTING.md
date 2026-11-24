@@ -11,7 +11,7 @@ integration tests are optional and use `MYVLLM_ROOT` with a compatible local
 checkout and prebuilt engine extension.
 
 For a kernel change, compare against the same numerical contract, including
-FP16 dequantization rounding for W4A16. Cover relevant tails, alignment,
+operand and output rounding for FP16/BF16. Cover relevant tails, alignment,
 streams and Graph lifetime. Record benchmark commands, timing boundaries,
 software/device versions and raw samples. Keep operator microbenchmarks,
 full forward and generation-loop measurements distinct.

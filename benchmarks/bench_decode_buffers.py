@@ -1,8 +1,8 @@
 """Real Qwen3 paired Graph generation: native versus buffered decode metadata.
 
-Both paths use the current measured INT4 routes and the engine's existing
+Both paths use the same BF16 dense weights and the engine's existing
 batched token D2H. Only decode metadata allocation/H2D preparation changes.
-Graph capture, INT4 packing and diagnostic profiling are outside timing.
+Graph capture and diagnostic profiling are outside timing.
 """
 import argparse
 import gc
@@ -21,9 +21,7 @@ if __package__:
     from .bench_qwen3_graph import Case, cpu_profile, load_prebuilt_extension, summary
 else:
     from bench_qwen3_graph import Case, cpu_profile, load_prebuilt_extension, summary
-from dandan_ops.integrations.myvllm import EngineQuantLinear, install_int4_projections
 from dandan_ops.integrations.myvllm_decode import install_buffered_decode
-import dandan_ops._dispatch as dispatch
 
 
 METRICS = ("batch_prefill_ms", "decode_ms", "decode_step_ms",
@@ -53,7 +51,7 @@ class MetadataCase(Case):
 
         # Case.__init__ captures immediately, so its initialization is unsuitable
         # for installing a new fixed-address slab before graph construction.
-        self.graph, self.measured = True, True
+        self.graph = True
         self.buffered = buffered
         self.prompts, self.tokens = prompts, tokens
         self.batch = len(prompts)
@@ -79,15 +77,6 @@ class MetadataCase(Case):
             self.bucket = self.runtime.graph_manager.capture(
                 self.batch, self.width, padding_block_ids=self.runtime.graph_padding_block_ids,
                 warmup=capture_warmup)
-        self.routes = []
-        device = model.model.embed_tokens.weight.device
-        for name, mod in model.named_modules():
-            if isinstance(mod, EngineQuantLinear) and name.startswith("model.layers.0."):
-                x = torch.empty(self.batch, mod.in_features, device=device, dtype=torch.float16)
-                self.routes.append({"name": name, "n": mod.out_features, "k": mod.in_features,
-                                    **mod.op.execution_info(x)})
-        if not self.routes:
-            raise AssertionError("no packed EngineQuantLinear projections were found")
         self.generations = 0
         self.last_cleanup = self.assert_clean()
 
@@ -154,47 +143,35 @@ def run(args):
     paths["library/myvllm_decode.py"] = Path(decode_module.__file__)
     paths["benchmark/bench_decode_buffers.py"] = Path(__file__).resolve()
     paths["benchmark/bench_qwen3_graph.py"] = Path(sys.modules[Case.__module__].__file__)
-    if Path(dispatch._path).is_file():
-        paths["library/dispatch_profile.json"] = Path(dispatch._path)
     source_hashes = {name: sha256(path) for name, path in paths.items()}
-    profile_hash = object_sha256(dispatch._profile)
-    if not dispatch._profile.get("routes", {}).get("w4a16"):
-        raise RuntimeError("a current measured W4A16 profile is required")
-
-    from mini_engine.config import QuantConfig
     from mini_engine.model import NativeQwen3Runner
 
     binary = load_prebuilt_extension(engine)
     torch.backends.cuda.matmul.allow_tf32 = False
-    torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = False
+    torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
     loader = NativeQwen3Runner.from_pretrained(
-        args.model, dtype=torch.float16, prefill_backend="auto", decode_backend="cuda",
+        args.model, dtype=torch.bfloat16, prefill_backend="auto", decode_backend="cuda",
         elementwise_backend="cuda", data_backend="cuda", linear_backend="torch",
         num_blocks=16, block_size=args.block_size, local_files_only=True,
         sampling_backend=args.sampling_backend)
-    quantization = install_int4_projections(
-        loader.model, QuantConfig("int4", activation_dtype="fp16", group_size=128))
-    signature = dispatch._device_signature(torch.cuda.current_device())
-    if dispatch._profile.get("environment") != signature:
-        raise RuntimeError("measured dispatch profile does not match the current GPU/PyTorch/CUDA environment")
     package = Path(importlib.import_module("dandan_ops").__file__).resolve().parent
     abi = f"cp{sys.version_info.major}{sys.version_info.minor}"
     extensions = sorted(package.glob(f"_C.{abi}-*.pyd"))
     report = {
         "gpu": torch.cuda.get_device_name(), "sm": list(torch.cuda.get_device_capability()),
         "python": sys.version, "torch": str(torch.__version__), "torch_cuda": torch.version.cuda,
-        "config": vars(args), "quantization": quantization,
+        "config": vars(args), "dtype": "bfloat16",
         "engine_extension": str(binary), "engine_extension_sha256": sha256(binary),
         "dandan_extension_sha256": {str(path): sha256(path) for path in extensions},
         "runtime_py_sha256": source_hashes["mini_engine/engine/runtime.py"],
-        "source_sha256_before": source_hashes, "dispatch_profile_sha256": profile_hash,
-        "weights": "same immutable quantized model instance; independent runner, KV cache, scheduler and graphs",
+        "source_sha256_before": source_hashes,
+        "weights": "same immutable BF16 model instance; independent runner, KV cache, scheduler and graphs",
         "timing_boundaries": {
             "generation": "Case.generation wall time: first runtime.step is prefill; following steps include scheduler, metadata preparation/H2D, graph replay, KV writes, greedy sampling and batched token D2H; fixed budget, EOS ignored",
             "decode_step_ms": "decode_ms divided by tokens-1; batch decode step latency, not per-request TPOT or GPU-only kernel time",
             "baseline": "current NativeBatchRuntime already uses _sample(...).cpu().tolist() for one batched token D2H",
-            "change": "decode metadata allocations and H2D preparation only; same measured INT4 routes, sampler and scheduler",
-            "excluded": "model loading/INT4 packing, graph capture, warmup, cleanup assertions, JSON and optional CPU profiling",
+            "change": "decode metadata allocations and H2D preparation only; same BF16 weights, sampler and scheduler",
+            "excluded": "model loading, graph capture, warmup, cleanup assertions, JSON and optional CPU profiling",
         },
         "results": [],
     }
@@ -204,10 +181,9 @@ def run(args):
     def check_sources():
         after = {name: sha256(path) for name, path in paths.items()}
         report["source_sha256_after"] = after
-        report["dispatch_profile_sha256_after"] = object_sha256(dispatch._profile)
-        report["sources_unchanged"] = after == source_hashes and report["dispatch_profile_sha256_after"] == profile_hash
+        report["sources_unchanged"] = after == source_hashes
         if not report["sources_unchanged"]:
-            report["invalid_reason"] = "source files or active dispatch profile changed during the benchmark"
+            report["invalid_reason"] = "source files changed during the benchmark"
             write_report(args.json, report)
             raise RuntimeError(report["invalid_reason"])
 
@@ -231,10 +207,9 @@ def run(args):
             assert cases[0].runner.cache is not cases[1].runner.cache
             assert cases[0].runtime is not cases[1].runtime
             assert cases[0].runner.model is cases[1].runner.model
-            assert cases[0].routes == cases[1].routes
             assert cases[0].width == cases[1].width
             row = {"batch": batch, "prompt_lengths": list(map(len, prompts)),
-                   "table_width": cases[0].width, "routes": {case.name: case.routes for case in cases},
+                   "table_width": cases[0].width,
                    "execution_info": {"after_prepare": {case.name: case.execution_info() for case in cases}}}
             expected_tokens = None
             for warmup in range(args.warmup):

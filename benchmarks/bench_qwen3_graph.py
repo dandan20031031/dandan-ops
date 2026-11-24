@@ -1,12 +1,4 @@
-"""Real-weight Qwen3: paired eager/Graph and previous/measured INT4 dispatch.
-
-Two timing boundaries are reported separately: fixed-context full-model
-forward, and the actual engine scheduler loop (metadata, greedy sampling,
-KV updates and token transfer included). Capture/packing are outside timing.
-The generation workload ignores EOS and runs a fixed token budget per request.
-Only this benchmark process uses the optional adapter; engine sources stay
-unchanged. Previous and measured dispatch always own separate captured graphs.
-"""
+"""Compare BF16 eager and CUDA Graph decode with local Qwen3 weights."""
 import argparse
 import cProfile
 import gc
@@ -24,11 +16,6 @@ import sys
 import time
 
 import torch
-from dandan_ops.integrations.myvllm import EngineQuantLinear, install_int4_projections
-if __package__:
-    from .bench_qwen3_engine import route_profile
-else:
-    from bench_qwen3_engine import route_profile
 
 
 def load_prebuilt_extension(engine):
@@ -92,9 +79,9 @@ def cpu_profile(fn):
 
 
 class Case:
-    def __init__(self, model, tokenizer, prompts, tokens, graph, measured, block_size):
+    def __init__(self, model, tokenizer, prompts, tokens, graph, block_size):
         from mini_engine.model import NativeQwen3Runner
-        self.graph, self.measured = graph, measured
+        self.graph = graph
         self.prompts, self.tokens = prompts, tokens
         self.batch = len(prompts)
         self.width = math.ceil((max(map(len,prompts))+tokens) / block_size)
@@ -106,19 +93,13 @@ class Case:
         self.runtime.prefix_cache = DisabledPrefixCache()
         self.runtime.eos_token_ids.clear()  # Equal work even when a prompt reaches EOS.
         self.bucket = None
-        with route_profile(measured):
-            if graph:
-                self.bucket = self.runtime.graph_manager.capture(self.batch,self.width,
-                    padding_block_ids=self.runtime.graph_padding_block_ids,warmup=3)
-            self.routes = []
-            for name, mod in model.named_modules():
-                if isinstance(mod,EngineQuantLinear) and name.startswith("model.layers.0."):
-                    x = torch.empty(self.batch,mod.in_features,device="cuda",dtype=torch.float16)
-                    self.routes.append({"name":name,**mod.op.execution_info(x)})
+        if graph:
+            self.bucket = self.runtime.graph_manager.capture(self.batch, self.width,
+                padding_block_ids=self.runtime.graph_padding_block_ids, warmup=3)
 
     @property
     def name(self):
-        return ("graph" if self.graph else "eager") + ("_measured" if self.measured else "_previous")
+        return "graph" if self.graph else "eager"
 
     def generation(self):
         from mini_engine.engine.request import GenerationRequest
@@ -146,12 +127,11 @@ class Case:
     def seed_probe(self):
         manager = self.runner.block_manager
         tables, tokens = [], []
-        with route_profile(self.measured):
-            for row, ids in enumerate(self.prompts):
-                blocks = manager.allocate(f"probe-{row}",self.width*manager.block_size)
-                logits = self.runner.model(torch.tensor(ids,device="cuda"),self.runner.cache,blocks)
-                tokens.append(logits[-1].argmax())
-                tables.append(blocks)
+        for row, ids in enumerate(self.prompts):
+            blocks = manager.allocate(f"probe-{row}",self.width*manager.block_size)
+            logits = self.runner.model(torch.tensor(ids,device="cuda"),self.runner.cache,blocks)
+            tokens.append(logits[-1].argmax())
+            tables.append(blocks)
         self.probe_tokens = torch.stack(tokens)
         self.probe_positions = torch.tensor(list(map(len,self.prompts)),device="cuda",dtype=torch.long)
         self.probe_tables = torch.tensor(tables,device="cuda",dtype=torch.long)
@@ -170,24 +150,15 @@ class Case:
 
 @torch.inference_mode()
 def validate_probes(cases, steps):
-    metrics = {"steps":steps,"same_route_eager_graph_max_abs":{},"cross_route":[]}
+    metrics = {"steps": steps, "eager_graph_max_abs": 0.0}
     for step in range(steps):
-        outputs = {}
-        for case in cases:
-            with route_profile(case.measured): outputs[case.name] = case.forward().clone()
-        for route in ("previous","measured"):
-            eager, graph = outputs[f"eager_{route}"],outputs[f"graph_{route}"]
-            torch.testing.assert_close(graph,eager,atol=2e-3,rtol=2e-3)
-            assert torch.equal(eager.argmax(-1),graph.argmax(-1))
-            metrics["same_route_eager_graph_max_abs"][route] = max(
-                metrics["same_route_eager_graph_max_abs"].get(route,0),(eager-graph).abs().max().item())
-        before, after = outputs["eager_previous"].float(),outputs["eager_measured"].float()
-        error = (after-before).norm()/before.norm().clamp_min(1e-12)
-        assert torch.isfinite(after).all() and error < 0.01
-        metrics["cross_route"].append({"max_abs":(after-before).abs().max().item(),
-            "relative_l2":error.item(), "argmax_identical":bool(torch.equal(after.argmax(-1),before.argmax(-1)))})
-        # Teacher force all cases with the same tokens to keep KV histories comparable.
-        tokens = outputs["eager_previous"].argmax(-1)
+        outputs = {case.name: case.forward().clone() for case in cases}
+        eager, graph = outputs["eager"], outputs["graph"]
+        torch.testing.assert_close(graph, eager, atol=1e-2, rtol=1e-2)
+        tokens = eager.argmax(-1)
+        assert torch.equal(tokens, graph.argmax(-1))
+        metrics["eager_graph_max_abs"] = max(
+            metrics["eager_graph_max_abs"], (eager - graph).abs().max().item())
         for case in cases:
             case.probe_tokens.copy_(tokens)
             case.probe_positions.add_(1)
@@ -201,8 +172,7 @@ def validate_probes(cases, steps):
 def measure_forward(cases,args):
     samples = {case.name:[] for case in cases}
     for case in cases:
-        with route_profile(case.measured):
-            for _ in range(args.warmup): case.forward()
+        for _ in range(args.warmup): case.forward()
         torch.cuda.synchronize()
     start,end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
     rng = random.Random(61)
@@ -210,14 +180,13 @@ def measure_forward(cases,args):
         order = list(cases)
         rng.shuffle(order)
         for case in order:
-            with route_profile(case.measured):
-                torch.cuda.synchronize()
-                wall = time.perf_counter()
-                start.record()
-                case.forward()
-                end.record()
-                end.synchronize()
-                elapsed = (time.perf_counter()-wall)*1000
+            torch.cuda.synchronize()
+            wall = time.perf_counter()
+            start.record()
+            case.forward()
+            end.record()
+            end.synchronize()
+            elapsed = (time.perf_counter()-wall)*1000
             samples[case.name].append({"wall_ms":elapsed,"event_ms":start.elapsed_time(end)})
     return {name:{"samples":rows, "wall_ms":summary([row["wall_ms"] for row in rows]),
                   "event_ms":summary([row["event_ms"] for row in rows])} for name,rows in samples.items()}
@@ -228,19 +197,17 @@ def run(args):
     os.environ["USE_TF"] = "0"
     sys.path.insert(0,str(Path(args.engine).resolve()))
     from mini_engine.model import NativeQwen3Runner
-    from mini_engine.config import QuantConfig
     binary = load_prebuilt_extension(args.engine)
     torch.backends.cuda.matmul.allow_tf32 = False
-    torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = False
-    runner = NativeQwen3Runner.from_pretrained(args.model,dtype=torch.float16,
+    torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
+    runner = NativeQwen3Runner.from_pretrained(args.model,dtype=torch.bfloat16,
         prefill_backend="auto",decode_backend="cuda",elementwise_backend="cuda",
         data_backend="cuda",linear_backend="torch",num_blocks=16,block_size=args.block_size,
         local_files_only=True)
-    quantization = install_int4_projections(runner.model,QuantConfig("int4",activation_dtype="fp16",group_size=128))
     report = {"gpu":torch.cuda.get_device_name(),"torch":str(torch.__version__),"torch_cuda":torch.version.cuda,
-        "config":vars(args),"quantization":quantization,"engine_extension_sha256":hashlib.sha256(binary.read_bytes()).hexdigest(),
+        "config":vars(args),"dtype":"bfloat16","engine_extension_sha256":hashlib.sha256(binary.read_bytes()).hexdigest(),
         "timing_boundaries":{"forward":"same full table width and context per case; output allocation/KV write included; Graph also copies device metadata; CUDA Event includes launch gaps",
-                             "generation":"actual engine scheduler, greedy sampling and per-token CPU transfer; fixed budget, EOS disabled; capture/packing excluded; prefill listed separately"},
+                             "generation":"actual engine scheduler, greedy sampling and per-token CPU transfer; fixed budget, EOS disabled; capture excluded; prefill listed separately"},
         "results":[]}
     for batch in args.batches:
         prompts = []
@@ -249,37 +216,35 @@ def run(args):
             ids = runner.tokenizer.apply_chat_template([{"role":"user","content":text}],
                 tokenize=True,add_generation_prompt=True,enable_thinking=False)
             prompts.append(ids)
-        cases = [Case(runner.model,runner.tokenizer,prompts,args.tokens,graph,measured,args.block_size)
-                 for graph in (False,True) for measured in (False,True)]
-        row = {"batch":batch,"prompt_lengths":list(map(len,prompts)),"table_width":cases[0].width,
-               "routes":{case.name:case.routes for case in cases}}
+        cases = [Case(runner.model,runner.tokenizer,prompts,args.tokens,graph,args.block_size)
+                 for graph in (False,True)]
+        row = {"batch":batch,"prompt_lengths":list(map(len,prompts)),"table_width":cases[0].width}
         generated, samples = {}, {case.name:[] for case in cases}
         for case in cases:
-            with route_profile(case.measured):
-                for _ in range(args.warmup): case.generation()
+            for _ in range(args.warmup): case.generation()
         rng = random.Random(51)
         for _ in range(args.repeats):
             order = list(cases)
             rng.shuffle(order)
             for case in order:
-                with route_profile(case.measured): sample,ids = case.generation()
+                sample,ids = case.generation()
+
                 if case.name in generated: assert generated[case.name] == ids
                 generated[case.name] = ids
                 samples[case.name].append(sample)
-        for route in ("previous","measured"):
-            assert generated[f"eager_{route}"] == generated[f"graph_{route}"]
+        assert generated["eager"] == generated["graph"]
         row["generation"] = {name:{"samples":values, **{key:summary([v[key] for v in values])
             for key in values[0]}} for name,values in samples.items()}
         row["tokens"] = generated
-        row["same_route_eager_graph_tokens_identical"] = True
-        row["previous_measured_tokens_identical"] = generated["eager_previous"] == generated["eager_measured"]
+        row["eager_graph_tokens_identical"] = True
         for case in cases: case.seed_probe()
         row["validation"] = validate_probes(cases,min(args.validate_steps,args.tokens-1))
         row["forward"] = measure_forward(cases,args)
         if args.profile_cpu:
             row["cpu_profile"] = {}
             for case in cases:
-                with route_profile(case.measured): row["cpu_profile"][case.name] = cpu_profile(case.forward)
+                row["cpu_profile"][case.name] = cpu_profile(case.forward)
+
         for case in cases: case.close_probe()
         report["results"].append(row)
         Path(args.json).parent.mkdir(parents=True, exist_ok=True)

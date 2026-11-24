@@ -26,9 +26,7 @@ assert Path(ops.__file__).resolve().is_relative_to(Path(sys.argv[1]))
 assert "mini_engine" not in sys.modules
 assert torch.cuda.is_available(), "GPU release check requires CUDA"
 load_extension(required=True)
-assert torch.ops.dandan_ops.w4a16_contract_version() == 2
-assert torch.ops.dandan_ops.elementwise_contract_version() == 1
-assert torch.ops.dandan_ops.attention_contract_version() == 1
+assert torch.ops.dandan_ops.dandan_ops_contract_version() == 1
 with torch.inference_mode():
     for dtype in (torch.float16, torch.bfloat16):
         x = torch.full((2, 1024), 300., device="cuda", dtype=dtype)
@@ -52,13 +50,21 @@ with torch.inference_mode():
     torch.testing.assert_close(ops.layer_norm(x,w,b,backend="cuda"), expected, atol=2e-5,rtol=2e-5)
     torch.testing.assert_close(ops.softmax(x,backend="cuda"), torch.softmax(x,-1))
     torch.testing.assert_close(ops.batch_norm_infer(x,w,b,backend="cuda"), x)
-    a = torch.randn(2,64,device="cuda",dtype=torch.float16)
-    weight = torch.randn(32,64,device="cuda",dtype=torch.float16)
-    torch.testing.assert_close(ops.gemm(a,weight,weight_transposed=True,backend="cuda"),
-                               a @ weight.t(),atol=2e-3,rtol=2e-3)
-    layer = ops.QuantizedLinear.from_float(weight, backend="cuda")
-    torch.testing.assert_close(layer(a), ops.quantized_linear(a,layer.packed_weight,layer.scales,
-        layer.zeros,in_features=64,backend="reference"),atol=2e-3,rtol=2e-3)
+    for dtype in (torch.bfloat16, torch.float16):
+        a = torch.ones(2, 64, device="cuda", dtype=dtype)
+        weight = torch.ones(32, 64, device="cuda", dtype=dtype)
+        torch.testing.assert_close(ops.gemm(a, weight, weight_transposed=True, backend="cuda"),
+                                   a @ weight.t())
+    offsets = torch.tensor([0, 1, 1, 2], dtype=torch.int32, device="cuda")
+    expert_weight = weight.bfloat16().expand(3, -1, -1)
+    torch.testing.assert_close(ops.grouped_gemm(a.bfloat16(), expert_weight, offsets, backend="cuda"),
+                               a.bfloat16() @ weight.bfloat16().t())
+    ids = torch.zeros((2, 1), device="cuda", dtype=torch.int64)
+    scores = torch.ones((2, 1), device="cuda")
+    gate_up = torch.ones((1, 8, 64), device="cuda", dtype=torch.bfloat16) / 64
+    down = torch.ones((1, 64, 4), device="cuda", dtype=torch.bfloat16) / 4
+    args = (a.bfloat16(), gate_up, down, ids, scores)
+    torch.testing.assert_close(ops.moe_ffn(*args, backend="cuda"), ops.moe_ffn(*args, backend="torch"))
     q = torch.randn(1,2,8,128,device="cuda",dtype=torch.float16)
     torch.testing.assert_close(ops.flash_attention(q,q,q,backend="cuda"),
                                ops.flash_attention(q,q,q,backend="torch"),atol=2e-3,rtol=2e-3)
@@ -83,9 +89,9 @@ ops.softmax(x).square().sum().backward()
 assert x.grad is not None and x.grad.isfinite().all()
 torch.cuda.synchronize()
 print(json.dumps({"gpu":torch.cuda.get_device_name(),"torch":str(torch.__version__),
-    "torch_cuda":torch.version.cuda,"elementwise_contract":1,"w4a16_contract":2,"attention_contract":1,
+    "torch_cuda":torch.version.cuda,"elementwise_contract":1,"gemm_contract":1,"attention_contract":1,
     "checks":["isolated wheel import","FP16/BF16 fused ops","RMS overflow","LayerNorm cancellation",
-              "CUDA Graph","Softmax autograd fallback","GEMM","W4A16","Attention FP16/BF16 D256",
+              "CUDA Graph","Softmax autograd fallback","GEMM FP16/BF16","BF16 Grouped GEMM","BF16 MoE FFN","Attention FP16/BF16 D256",
               "packed prefill","direct paged decode"]}))
 '''
 
@@ -97,7 +103,7 @@ def main():
     root = Path(__file__).resolve().parents[1]
     wheel = args.wheel.resolve(strict=True)
     sources = ["dandan_ops/elementwise.py", "dandan_ops/functional.py", "dandan_ops/attention.py",
-               "dandan_ops/_extension.py", "dandan_ops/__init__.py"]
+               "dandan_ops/_extension.py", "dandan_ops/__init__.py", "dandan_ops/moe.py"]
     with zipfile.ZipFile(wheel) as archive:
         for name in sources:
             if archive.read(name) != (root/name).read_bytes():

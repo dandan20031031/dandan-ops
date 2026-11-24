@@ -11,32 +11,28 @@ from pathlib import Path
 
 def select(report, min_gain):
     environment = {key: report[key] for key in ("gpu", "sm", "torch", "torch_cuda")}
-    routes = {"dense": {}, "w4a16": {}}
-    decisions = []
+    dtype = report.get("config", {}).get("dtype", "float16")
+    routes, decisions = {}, []
     for row in report["results"]:
         m, n, k = row["shape_MNK"]
         key = f"{m}x{n}x{k}"
         times = {name: item["median_us"] for name, item in row["timing"].items()}
-        for family, candidates, incumbent in (
-            ("dense", {"torch_fp16": "torch", "hgemm_v8": "cuda", "hgemm_tma": "tma"},
-             "hgemm_tma" if m % 128 == 0 and n % 64 == 0 and k % 64 == 0 else "hgemm_v8"),
-            ("w4a16", {"w4a16_small": "w4a16_small", "w4a16_gemv": "w4a16_gemv",
-                        "w4a16_tensorcore": "w4a16_tensorcore"},
-             "w4a16_gemv" if m == 1 else "w4a16_tensorcore"),
-        ):
-            available = {name: route for name, route in candidates.items() if name in times}
-            if incumbent not in available:
-                continue
-            winner = min(available, key=lambda name: times[name])
-            if times[winner] > times[incumbent] * (1 - min_gain):
-                winner = incumbent
-            routes[family][key] = available[winner]
-            decisions.append({"family": family, "shape": key, "incumbent": incumbent,
-                              "selected": winner, "selected_us": times[winner],
-                              "incumbent_us": times[incumbent]})
-    return {"dispatch_revision": 1, "environment": environment,
-            "layout": "contiguous A[M,K], weight[N,K]; FP16; INT4 group_size=64",
-            "min_gain": min_gain, "routes": routes, "decisions": decisions}
+        incumbent = "hgemm_tma" if "hgemm_tma" in times else "hgemm_v8"
+        candidates = {"torch": "torch", "torch_fp16": "torch",
+                      "hgemm_v8": "cuda", "hgemm_tma": "tma"}
+        available = {name: route for name, route in candidates.items() if name in times}
+        if incumbent not in available:
+            continue
+        winner = min(available, key=times.__getitem__)
+        if times[winner] > times[incumbent] * (1 - min_gain):
+            winner = incumbent
+        routes[key] = available[winner]
+        decisions.append({"family": "dense", "shape": key, "incumbent": incumbent,
+                          "selected": winner, "selected_us": times[winner],
+                          "incumbent_us": times[incumbent]})
+    return {"dispatch_revision": 1, "environment": environment, "dtype": dtype,
+            "layout": "contiguous A[M,K], weight[N,K]",
+            "min_gain": min_gain, "routes": {"dense": routes}, "decisions": decisions}
 
 
 def main():
