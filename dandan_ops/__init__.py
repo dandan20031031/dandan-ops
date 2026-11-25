@@ -8,9 +8,8 @@ from .attention import (flash_attention, flash_attention_execution_info,
                         flash_attention_varlen, paged_attention,
                         flash_attention_varlen_execution_info, paged_attention_execution_info,
                         prepare_varlen_attention, prepare_paged_attention,
-                        VarlenAttentionPlan, PagedAttentionPlan)
-
-from .dsa import dsa_indexer, sparse_mla_prefill, sparse_mla_decode
+                        VarlenAttentionPlan, PagedAttentionPlan,
+                        dsa_indexer, sparse_mla_prefill, sparse_mla_decode)
 
 __all__ = [
     "gemm",

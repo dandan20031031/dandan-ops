@@ -168,7 +168,12 @@ dandan-ops/
 │   ├── csrc/                扩展入口和各算子族的 device launcher
 │   ├── profiles/            运行时后端路由表
 │   ├── functional.py        函数接口
-│   ├── attention.py         dense / packed / paged Attention 与 metadata plan
+│   ├── attention/           dense / packed / paged / MLA attention
+│   │   ├── api.py           公开入口
+│   │   ├── spec.py          输入校验与后端路由
+│   │   ├── plan.py          varlen / paged metadata plan
+│   │   ├── reference.py     SDPA 与 MLA 参考实现
+│   │   └── indexer.py       DSA indexer 与 sparse MLA
 │   ├── elementwise.py       Norm、Softmax 与融合小算子
 │   └── moe.py               BF16 Grouped GEMM 与 MoE FFN
 ├── include/dandan_ops/      CUDA kernel 实现

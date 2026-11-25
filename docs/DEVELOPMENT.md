@@ -10,7 +10,7 @@
 
 | 层 | 位置 | 职责 |
 |---|---|---|
-| Python API 和分发 | `dandan_ops/functional.py`、`attention.py`、`elementwise.py`、`moe.py` | 根据 dtype、shape、设备和后端请求选择路径。GEMM 通过 `_dispatch.py` 读取与设备及工具链匹配的离线路由。 |
+| Python API 和分发 | `dandan_ops/functional.py`、`attention/`、`elementwise.py`、`moe.py` | 根据 dtype、shape、设备和后端请求选择路径。GEMM 通过 `_dispatch.py` 读取与设备及工具链匹配的离线路由；attention 的校验与路由集中在 `attention/spec.py`。 |
 | Device launcher | `dandan_ops/csrc/<算子族>/device/` | 注册 PyTorch 算子、校验输入，并在当前 CUDA stream 上启动 kernel。 |
 | Kernel | `include/dandan_ops/<算子族>/kernel/` | CUDA 线程映射、访存、同步、计算和写回。tile 形状、线程数和动态共享内存由 kernel 头内的配置结构体（`Sm80Tile`、`Sm120TmaGemm`）统一给出，launcher 只读取这些常量，不再手算或用宏。 |
 | 架构原语 | `include/dandan_ops/arch/` | ldmatrix、`mma.sync`、swizzle、cp.async、mbarrier、TMA 和 tensor map 描述符的唯一落点。`arch.h` 的 `DANDAN_ARCH_HAS_SM90_TMA` 是唯一判断指令可用性的地方，kernel 内部不再测试 `__CUDA_ARCH__`。 |

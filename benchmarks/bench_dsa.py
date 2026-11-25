@@ -10,8 +10,10 @@ import dandan_ops as ops
 
 if __package__:
     from .bench_hgemm import measure
+    from .sources import ATTENTION_SPARSE
 else:
     from bench_hgemm import measure
+    from sources import ATTENTION_SPARSE
 
 
 SCALE = 192**-0.5
@@ -137,10 +139,8 @@ def main():
     ]
     root = Path(__file__).resolve().parents[1]
     tracked_sources = (
-        "benchmarks/bench_dsa.py", "benchmarks/bench_hgemm.py", "dandan_ops/dsa.py",
-        "dandan_ops/csrc/attention/device/sparse_mla.cu", "include/dandan_ops/attention/kernel/decode.cuh",
-        "include/dandan_ops/attention/kernel/sparse_mla.cuh",
-    )
+        "benchmarks/bench_dsa.py", "benchmarks/bench_hgemm.py",
+    ) + ATTENTION_SPARSE
     report = {
         "gpu": torch.cuda.get_device_name(), "sm": torch.cuda.get_device_capability(),
         "torch": str(torch.__version__), "torch_cuda": torch.version.cuda,

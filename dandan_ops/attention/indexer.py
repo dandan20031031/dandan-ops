@@ -1,13 +1,13 @@
 """DeepSeek V3.2 index selection and absorbed sparse MLA inference."""
 import torch
 
-from ._extension import load_extension
-from .attention import _integer, _options
+from .._extension import load_extension
+from .reference import mla_reference
+from .spec import _integer, _options
 
 _LATENT_DIM = 512
 _QK_DIM = 576
 _MAX_TOPK = 2048
-
 
 def dsa_indexer(q, k, weights, *, query_start=0, topk=_MAX_TOPK):
     """Select causal token IDs from prepared indexer Q/K and scaled head weights.
@@ -75,11 +75,9 @@ def dsa_indexer(q, k, weights, *, query_start=0, topk=_MAX_TOPK):
         outputs.append(best_ids)
     return torch.cat(outputs, dim=1)
 
-
-def _metadata(t, q):
+def _check_metadata(t, q):
     if t.dtype != torch.int32 or t.device != q.device:
         raise ValueError("Sparse MLA metadata must be int32 on the query device")
-
 
 def _check(q, kv, indices, *, paged):
     if q.ndim != (3 if paged else 4) or kv.ndim != 3:
@@ -88,10 +86,9 @@ def _check(q, kv, indices, *, paged):
         raise ValueError("Sparse MLA requires nonempty queries and Q/K dimension 576")
     if kv.device != q.device or kv.dtype != q.dtype or not q.is_floating_point():
         raise ValueError("Sparse MLA requires matching floating-point query and KV tensors")
-    _metadata(indices, q)
+    _check_metadata(indices, q)
     if indices.shape[:-1] != q.shape[:-2] or indices.ndim != q.ndim - 1 or indices.size(-1) > _MAX_TOPK:
         raise ValueError("invalid Sparse MLA indices shape or top-k exceeds 2048")
-
 
 def _use_cuda(q, kv, backend, name):
     if backend not in ("auto", "torch", "cuda"):
@@ -106,16 +103,6 @@ def _use_cuda(q, kv, backend, name):
     if backend == "cuda":
         raise ValueError("Sparse MLA CUDA requires a rebuilt extension and SM80+ BF16 inference tensors")
     return False
-
-
-def _reference(q, selected, valid, scale):
-    selected = selected.masked_fill(~valid.unsqueeze(-1), 0).float()
-    scores = (torch.einsum("...hd,...kd->...hk", q.float(), selected) * scale)
-    scores = scores.masked_fill(~valid.unsqueeze(-2), -torch.inf)
-    empty = ~valid.any(dim=-1, keepdim=True).unsqueeze(-2)
-    probabilities = scores.masked_fill(empty, 0).softmax(dim=-1)
-    return torch.einsum("...hk,...kd->...hd", probabilities, selected[..., :_LATENT_DIM]).to(q.dtype)
-
 
 def sparse_mla_prefill(q, kv, indices, *, query_start=0, scale=None, backend="auto"):
     """Absorbed sparse prefill. Q [B,Q,H,576], KV [B,K,576], indices [B,Q,topk]."""
@@ -133,15 +120,14 @@ def sparse_mla_prefill(q, kv, indices, *, query_start=0, scale=None, backend="au
         ids = indices[:, offset]
         valid = (ids >= 0) & (ids <= query_start + offset)
         selected = kv[batch, ids.masked_fill(~valid, 0).long()]
-        outputs.append(_reference(q[:, offset], selected, valid, scale))
+        outputs.append(mla_reference(q[:, offset], selected, valid, scale))
     return torch.stack(outputs, dim=1)
-
 
 def sparse_mla_decode(q, kv, indices, block_tables, context_lens, *, scale=None, backend="auto"):
     """Absorbed sparse decode. Q [B,H,576], paged KV [pages,page_size,576], indices [B,topk]."""
     _check(q, kv, indices, paged=True)
-    _metadata(block_tables, q)
-    _metadata(context_lens, q)
+    _check_metadata(block_tables, q)
+    _check_metadata(context_lens, q)
     batch = q.size(0)
     if (min(kv.shape[:2]) <= 0 or block_tables.ndim != 2
             or block_tables.size(0) != batch or context_lens.shape != (batch,)):
@@ -153,7 +139,7 @@ def sparse_mla_decode(q, kv, indices, block_tables, context_lens, *, scale=None,
             block_tables.contiguous(), context_lens.contiguous(), scale)
     width = block_tables.size(1)
     if width == 0:
-        return _reference(q, kv[0, :0].expand(batch, 0, _QK_DIM), indices[:, :0].bool(), scale)
+        return mla_reference(q, kv[0, :0].expand(batch, 0, _QK_DIM), indices[:, :0].bool(), scale)
     page_size = kv.size(1)
     capacity = width * page_size
     valid = ((indices >= 0) & (indices < context_lens[:, None])
@@ -162,4 +148,4 @@ def sparse_mla_decode(q, kv, indices, block_tables, context_lens, *, scale=None,
     pages = block_tables.gather(1, ids // page_size)
     valid = valid & (pages >= 0) & (pages < kv.size(0))
     selected = kv[pages.masked_fill(~valid, 0).long(), ids % page_size]
-    return _reference(q, selected, valid, scale)
+    return mla_reference(q, selected, valid, scale)

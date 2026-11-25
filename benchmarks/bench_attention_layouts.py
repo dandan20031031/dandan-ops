@@ -12,6 +12,11 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 import dandan_ops as ops
+
+if __package__:
+    from .sources import ATTENTION_DENSE
+else:
+    from sources import ATTENTION_DENSE
 if __package__:
     from .bench_hgemm import measure
 else:
@@ -60,8 +65,7 @@ def run(args):
                  "timing":measure(paths,args.warmup,args.repeats,args.batch),
                  "max_abs":float((actual.float()-expected.float()).abs().max())})
     root=Path(__file__).resolve().parents[1]
-    sources=["dandan_ops/attention.py","dandan_ops/csrc/attention/device/flash_inference.cu",
-             "include/dandan_ops/attention/kernel/decode.cuh","include/dandan_ops/attention/kernel/sm80_prefill.cuh"]
+    sources=list(ATTENTION_DENSE)
     report={"gpu":torch.cuda.get_device_name(),"sm":torch.cuda.get_device_capability(),
             "torch":str(torch.__version__),"torch_cuda":torch.version.cuda,"config":vars(args),
             "timing_mode":__doc__,"source_sha256":{s:hashlib.sha256((root/s).read_bytes()).hexdigest() for s in sources},

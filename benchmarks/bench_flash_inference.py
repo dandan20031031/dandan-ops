@@ -14,6 +14,11 @@ import torch
 import torch.nn.functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
 import dandan_ops
+
+if __package__:
+    from .sources import ATTENTION_DENSE
+else:
+    from sources import ATTENTION_DENSE
 if __package__:
     from .bench_hgemm import measure
 else:
@@ -119,8 +124,7 @@ def run(args):
               "timing_mode": "CUDA Graph GPU latency per call; repeated inputs/warm cache",
               "config": vars(args), "results": rows}
     root = Path(__file__).resolve().parents[1]
-    sources = ["dandan_ops/attention.py", "dandan_ops/csrc/attention/device/flash_inference.cu",
-               "include/dandan_ops/attention/kernel/decode.cuh", "include/dandan_ops/attention/kernel/sm80_prefill.cuh"]
+    sources = ATTENTION_DENSE
     report["source_sha256"] = {s: hashlib.sha256((root/s).read_bytes()).hexdigest() for s in sources}
     Path(args.json).parent.mkdir(parents=True, exist_ok=True)
     Path(args.json).write_text(json.dumps(report, indent=2), encoding="utf-8")

@@ -102,7 +102,10 @@ def main():
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     wheel = args.wheel.resolve(strict=True)
-    sources = ["dandan_ops/elementwise.py", "dandan_ops/functional.py", "dandan_ops/attention.py",
+    sources = ["dandan_ops/elementwise.py", "dandan_ops/functional.py",
+               "dandan_ops/attention/__init__.py", "dandan_ops/attention/api.py",
+               "dandan_ops/attention/plan.py", "dandan_ops/attention/reference.py",
+               "dandan_ops/attention/spec.py", "dandan_ops/attention/indexer.py",
                "dandan_ops/_extension.py", "dandan_ops/__init__.py", "dandan_ops/moe.py"]
     with zipfile.ZipFile(wheel) as archive:
         for name in sources:
