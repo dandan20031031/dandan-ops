@@ -139,7 +139,7 @@ activated = ops.silu_and_mul(normalized, summed)
 详见 [基准与复现](docs/BENCHMARKS.md)，支撑当前结论的原始 JSON 数据保留在仓库。
 报告集中在 [benchmarks/results](benchmarks/results/)，供复核与离线校准使用；
 运行时只读取 `dandan_ops/profiles/` 中的后端路由表。
-当前完整回归为 **350 passed、4 skipped**（另有 5 项 ABI/adapter 用例需要可创建的临时目录）；
+当前完整回归为 **380 passed，无 skipped**（本机沙箱另有 3 项扩展发现用例需要可创建的临时目录）；
 135 项 Attention 测试及 sanitizer 范围
 见 [接入说明](docs/ATTENTION.md)。ABI 发现测试覆盖 Windows/Linux 文件命名。
 已有 CUDA 测试覆盖尾块、未对齐输入、非默认 stream、CUDA Graph、数值契约、KV 隔离和异常恢复，
@@ -196,6 +196,7 @@ dandan-ops/
 ├── tests/                   数值、边界与 Graph 测试
 ├── scripts/                 构建、路由选择、wheel 验证
 ├── docs/                    接口约定与基准说明
+├── AGENTS.md                架构开发规则（改代码前必读）
 ├── .github/workflows/       CI
 ├── setup.py
 ├── pyproject.toml
@@ -204,7 +205,8 @@ dandan-ops/
 
 从仓库根目录通过 `python -m benchmarks.bench_qwen3_gemm ...` 运行基准；
 各入口见 [基准说明](docs/BENCHMARKS.md)。
-新增架构或 kernel 路径见 [架构扩展](docs/DEVELOPMENT.md#架构扩展)。
+新增算子、新增架构、测试与构建规则见 [AGENTS.md](AGENTS.md)（同时保留
+[架构扩展](docs/DEVELOPMENT.md#架构扩展) 的层表说明）。
 
 欢迎带上 GPU、PyTorch/CUDA 版本、shape、后端与最小复现提交 Issue 或 Pull Request。
 贡献方式见 [CONTRIBUTING.md](CONTRIBUTING.md)。

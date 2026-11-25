@@ -40,11 +40,8 @@ MFU 的分子只统计有效行，tile 填充和调度开销计入实测用时�
 只有设备、GPU 架构、PyTorch/CUDA、dtype、布局和精确形状匹配时才使用 profile。
 应在目标机器重新校准后更新；不要把选择 PyTorch 路由写成自写 GEMM 超过 cuBLAS。
 
-`bench_qwen3_graph` 还需要兼容引擎及自行取得的模型权重，脚本不修改引擎源码或触发引擎 JIT：
-
-```powershell
-python -m benchmarks.bench_qwen3_graph --engine ../myvllm --model ../myvllm/models/Qwen3-0.6B --batches 1 2 4 8 --tokens 16 --repeats 11
-```
+引擎侧的 Graph decode 基准随引擎仓库维护（本库不再包含 `bench_qwen3_graph`）；
+`results/bench_qwen3_graph.json` 作为历史测量保留，不代表当前代码。
 
 ## 当前小算子与 Attention 结果
 
@@ -80,7 +77,7 @@ benchmark 在计时外用 profiler 确认自动后端、探测强制后端；可
 ## 验证范围
 
 回归测试包含 CPU/reference、数值契约、未对齐/尾块、stream 和 CUDA Graph。
-当前完整回归为 **350 passed、4 skipped**（另有 5 项 ABI/adapter 用例需要可创建的临时目录）；
+当前完整回归为 **380 passed，无 skipped**（本机沙箱另有 3 项扩展发现用例需要可创建的临时目录）；
 新增测试和 sanitizer 范围见
 [Attention 验证](ATTENTION.md#接入范围与复现)。
 小型 Qwen3 FP16/BF16 prefill 和三步缓存 decode 的 logits 在容差内、argmax 一致。

@@ -1,14 +1,18 @@
 # Contributing
 
+Read [AGENTS.md](AGENTS.md) first: it defines the layer boundaries, the operator
+placement rules, the contract-version policy and the test matrix a change has to
+satisfy. The notes below cover reporting and release checks.
+
 Issues and pull requests are welcome. For a bug, provide a minimal example,
 GPU/SM, OS, Python/PyTorch/CUDA versions, input shape/dtype/stride, selected
 backend and the error or numerical mismatch. Avoid including model weights,
 credentials or machine-specific private files.
 
 Install the `dev` extra and run `python -m pytest -q`. CPU CI checks contracts
-and fallbacks; CUDA changes also need tests on the affected GPU. myvllm
-integration tests are optional and use `MYVLLM_ROOT` with a compatible local
-checkout and prebuilt engine extension.
+and fallbacks; CUDA changes also need tests on the affected GPU. The inference
+engine keeps its own integration tests next to the engine; this repository only
+tests the operator contracts.
 
 For a kernel change, compare against the same numerical contract, including
 operand and output rounding for FP16/BF16. Cover relevant tails, alignment,
