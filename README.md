@@ -21,6 +21,10 @@ CUDA Toolkit 12.8，Visual Studio 2022 MSVC 14.44。** Linux 和其他 GPU 尚�
 | Attention | FP16/BF16、D64/128/256、GQA；dense、packed 变长 prefill、直接读取分页 KV 的 decode；causal/滑窗/softcap |
 | Norm / Softmax | FP16/BF16/FP32 RMSNorm，FP32 LayerNorm/Softmax；梯度需求回退 PyTorch |
 | 融合小算子 | FP16/BF16 残差 + RMSNorm、SiLU × Mul；明确舍入约定，不修改输入 |
+| 数据算子 | `embedding`、`residual_add`、`rope`（split-half，支持 partial rotary 与位置偏移） |
+| 采样 | GPU 内 `sample`（greedy，可进 CUDA Graph）；temperature/top-k/top-p 走 PyTorch 参考 |
+| 量化存储 | `pack_int4` / `QuantizedLinear` 契约（W4A16 CUDA 内核待接） |
+| 能力查询 | `capabilities()` 返回 JSON，`contract_version` 在加接口时递增 |
 | 后端选择 | `auto` + 显式后端；98 条离线路由严格匹配设备、版本和精确形状 |
 
 Attention 新增独立分页 decode 接口，读取物理 KV 页；KV 分配、写入和请求归属继续由引擎负责。
@@ -175,10 +179,18 @@ dandan-ops/
 │   │   ├── reference.py     SDPA 与 MLA 参考实现
 │   │   └── indexer.py       DSA indexer 与 sparse MLA
 │   ├── elementwise.py       Norm、Softmax 与融合小算子
+│   ├── data.py              embedding / residual_add / rope
+│   ├── sampling.py          greedy 采样与参考实现
+│   ├── quantization.py      INT4 打包与校验
+│   ├── quantized_linear.py  W4A16 Linear 契约（当前为反量化基线）
+│   ├── capabilities.py      能力查询 JSON
 │   └── moe.py               BF16 Grouped GEMM 与 MoE FFN
 ├── include/dandan_ops/      CUDA kernel 实现
 │   ├── arch/                架构原语（mma / cp.async / TMA / mbarrier）
-│   └── detail/              共用数值约定
+│   ├── detail/              共用数值约定
+│   ├── elementwise/kernel/  逐元素与逐行算子（含 embedding / rope）
+│   ├── sampling/kernel/     归约算子（argmax）
+│   └── attention/ gemm/     其余算子族
 ├── benchmarks/              benchmark 脚本
 │   └── results/             支撑当前结论的原始报告
 ├── tests/                   数值、边界与 Graph 测试

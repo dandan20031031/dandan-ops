@@ -66,6 +66,8 @@ if os.environ.get("DANDAN_BUILD_CUDA", "1") != "0" and torch.version.cuda is not
             "dandan_ops/csrc/attention/device/sparse_mla.cu",
             "dandan_ops/csrc/elementwise/device/elementwise_fp32.cu",
             "dandan_ops/csrc/elementwise/device/elementwise_lowp.cu",
+            "dandan_ops/csrc/elementwise/device/elementwise_data.cu",
+            "dandan_ops/csrc/sampling/device/sampling.cu",
         ],
         libraries=["cuda"],
         include_dirs=[str(root / "include")],

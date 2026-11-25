@@ -10,7 +10,7 @@ namespace dandan_elementwise {
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
 
-__device__ float block_sum(float value, float* scratch) {
+__device__ __forceinline__ float block_sum(float value, float* scratch) {
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     #pragma unroll
     for (int offset = 16; offset > 0; offset /= 2)

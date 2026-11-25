@@ -5,7 +5,7 @@ import torch
 
 # Mirrors include/dandan_ops/version.h. The extension answers with a single
 # contract version, so one check covers every operator family.
-_CONTRACT_VERSION = 1
+_CONTRACT_VERSION = 2
 _loaded = False
 
 
