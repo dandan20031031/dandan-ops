@@ -2,7 +2,11 @@
 
 #include "sm80_prefill.cuh"
 
+#include <dandan_ops/arch/mma_sm80.cuh>
+
 namespace dandan_flash {
+using dandan_ops::arch::ldmatrix_x2;
+
 constexpr int mla_latent = 512;
 constexpr int mla_qk = 576;
 constexpr int mla_partial_stride = mla_latent + 4;
@@ -14,10 +18,6 @@ template<int CachedQ>
 constexpr int mla_sparse_smem = (mla_heads_per_tile * (mla_stride - CachedQ)
                                  + mla_keys_per_tile * mla_stride) * sizeof(__nv_bfloat16);
 
-__device__ __forceinline__ void mla_ldmatrix_x2(uint32_t& lo, uint32_t& hi, uint32_t address) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
-                 : "=r"(lo), "=r"(hi) : "r"(address));
-}
 
 // Each CTA reuses a gathered KV tile across 16 query heads. Warps first
 // partition the score columns, then partition the latent output columns.
@@ -128,7 +128,7 @@ __global__ void __launch_bounds__(128) sparse_mla_tensorcore(
         for (int fragment = 0; fragment < cached_fragments; ++fragment) {
             const auto& a = q_fragments[fragment];
             uint32_t b0, b1;
-            mla_ldmatrix_x2(b0, b1, shared_address(
+            ldmatrix_x2(b0, b1, shared_address(
                 ks + (warp * 8 + row8) * stride + fragment * 16 + (matrix & 1) * 8));
             mma_m16n8k16<T>(score[0], score[1], score[2], score[3], a[0], a[1], a[2], a[3], b0, b1);
         }
@@ -137,7 +137,7 @@ __global__ void __launch_bounds__(128) sparse_mla_tensorcore(
             uint32_t a0, a1, a2, a3, b0, b1;
             ldmatrix_x4(a0, a1, a2, a3, shared_address(
                 qs + (row8 + (matrix & 1) * 8) * q_stride + k - CachedQ + (matrix >> 1) * 8));
-            mla_ldmatrix_x2(b0, b1, shared_address(
+            ldmatrix_x2(b0, b1, shared_address(
                 ks + (warp * 8 + row8) * stride + k + (matrix & 1) * 8));
             mma_m16n8k16<T>(score[0], score[1], score[2], score[3], a0, a1, a2, a3, b0, b1);
         }

@@ -1,21 +1,9 @@
 # 基准与复现
 
 运行库只读取 `dandan_ops/profiles/` 的离线路由；不会导入 benchmark，也不会运行时调优。
-新报告默认写入忽略的 `build/benchmarks/`，避免每次测试在源码目录留下文件。
-`benchmarks/results/` 只保留四份历史测量报告：
-
-| 报告 | 保留原因 |
-|---|---|
-| [bench_qwen3_calibration_complete.json](../benchmarks/results/bench_qwen3_calibration_complete.json) | 历史 FP16 dense/W4A16 路由校准 |
-| [bench_elementwise.json](../benchmarks/results/bench_elementwise.json) | FP16/BF16 小算子结果，Graph 与 eager 分开 |
-| [bench_flash_dispatch.json](../benchmarks/results/bench_flash_dispatch.json) | 自写 Attention、SDPA math、cuDNN 的对照 |
-| [bench_qwen3_graph.json](../benchmarks/results/bench_qwen3_graph.json) | 旧/新路由的真实 Qwen3 Graph 验证 |
-
-历史迭代、失败/冒烟报告和旧开发日志已移出工作目录。先前已发布的报告可从
-[清理前版本](https://github.com/dandan20031031/dandan-ops/tree/1800a2c/benchmarks/results)
-查阅；本机额外保存完整 ZIP 快照，不作为安装依赖或随源码上传。
-报告中的 source hash 对应测量时的代码；
-本轮文档与目录整理不代表新的性能测量，也不改写旧数值或哈希。
+原始测量报告不再随仓库分发（已归档到项目外），本文件只保留结论表格和可重复的入口；
+新报告默认写入忽略的 `build/benchmarks/`。历史报告中的 source hash 对应测量时的代码，
+本文档整理不代表新的性能测量。
 
 ## 可重复使用的入口
 
@@ -40,8 +28,7 @@ MFU 的分子只统计有效行，tile 填充和调度开销计入实测用时�
 只有设备、GPU 架构、PyTorch/CUDA、dtype、布局和精确形状匹配时才使用 profile。
 应在目标机器重新校准后更新；不要把选择 PyTorch 路由写成自写 GEMM 超过 cuBLAS。
 
-引擎侧的 Graph decode 基准随引擎仓库维护（本库不再包含 `bench_qwen3_graph`）；
-`results/bench_qwen3_graph.json` 作为历史测量保留，不代表当前代码。
+引擎侧的 Graph decode 基准随引擎仓库维护；本库不再包含对应的脚本或测量数据。
 
 ## 当前小算子与 Attention 结果
 

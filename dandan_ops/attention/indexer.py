@@ -5,7 +5,6 @@ from .._extension import load_extension
 from .reference import mla_reference
 from .spec import _integer, _options
 
-_LATENT_DIM = 512
 _QK_DIM = 576
 _MAX_TOPK = 2048
 

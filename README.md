@@ -136,8 +136,7 @@ activated = ops.silu_and_mul(normalized, summed)
 
 实测区分单算子、完整 forward 和实际生成循环，不把 microbenchmark 倍率当成端到端收益。
 
-详见 [基准与复现](docs/BENCHMARKS.md)，支撑当前结论的原始 JSON 数据保留在仓库。
-报告集中在 [benchmarks/results](benchmarks/results/)，供复核与离线校准使用；
+详见 [基准与复现](docs/BENCHMARKS.md)。原始测量报告不随仓库分发，只保留结论与复现入口；
 运行时只读取 `dandan_ops/profiles/` 中的后端路由表。
 当前完整回归为 **380 passed，无 skipped**（本机沙箱另有 3 项扩展发现用例需要可创建的临时目录）；
 135 项 Attention 测试及 sanitizer 范围
@@ -191,8 +190,7 @@ dandan-ops/
 │   ├── elementwise/kernel/  逐元素与逐行算子（含 embedding / rope）
 │   ├── sampling/kernel/     归约算子（argmax）
 │   └── attention/ gemm/     其余算子族
-├── benchmarks/              benchmark 脚本
-│   └── results/             支撑当前结论的原始报告
+├── benchmarks/              benchmark 脚本（报告写入忽略的 build/benchmarks/）
 ├── tests/                   数值、边界与 Graph 测试
 ├── scripts/                 构建、路由选择、wheel 验证
 ├── docs/                    接口约定与基准说明

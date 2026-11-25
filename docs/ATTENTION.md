@@ -137,14 +137,8 @@ Paged PyTorch reference 不允许 capture，避免捕获 CPU 常量后忽略后�
 KV 的多 query/chunked prefill，也未修改 myvllm 模型或验证 Qwen3.5 完整 logits/生成。
 请求调度、KV 写入、Prefix Cache 与混合状态缓存继续由引擎负责。
 
-2026-10-26，在上述 RTX 5080/cu128 环境完成：
-
-- 全库回归 **528 passed、1 skipped**；跳过的是新版引擎不适用的旧 Graph adapter 模块。
-- 新增 Attention 测试 **135 passed**，包含两种精度、三种 D、Qwen3.5 的 16Q/4KV 头配置、
-  序列与物理页尾块、请求隔离、NaN padding、metadata 异常、梯度回退、非默认 stream 和 Graph 更新。
-- Compute Sanitizer memcheck：**135 passed、0 errors**。
-- 自研 `dandan_flash` kernel racecheck：**127 passed、8 deselected，0 errors、0 warnings**。
-- 独立目录安装 wheel 后，在新进程验证 FP16/BF16 D256、packed prefill、paged decode 及原有算子。
+测试入口：`tests/test_flash_inference.py`（dense）、`tests/test_attention_extended.py`
+（packed/paged/Graph）、`tests/test_dsa.py`（indexer 与 sparse MLA）；当前回归计数见 README。
 
 Sanitizer 13.3 使用 `--report-api-errors explicit`；默认 extended 模式会额外记录驱动的
 “Selective device code recompilation in progress”提示。设备内存与显式 CUDA API 错误检查保持启用。
