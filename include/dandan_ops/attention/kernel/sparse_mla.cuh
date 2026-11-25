@@ -1,25 +1,8 @@
 #pragma once
 
-#include <cstdint>
-
-#include <cuda_bf16.h>
-#include <cuda_pipeline.h>
-#include <cuda_runtime.h>
-
-#include <dandan_ops/arch/mma_sm80.cuh>
-#include <dandan_ops/arch/ptx.h>
-#include <dandan_ops/detail/numeric.h>
+#include "sm80_prefill.cuh"
 
 namespace dandan_flash {
-
-using dandan_ops::arch::ldmatrix_x2;
-using dandan_ops::arch::ldmatrix_x4;
-using dandan_ops::arch::ldmatrix_x4_trans;
-using dandan_ops::arch::mma_m16n8k16;
-using dandan_ops::arch::shared_address;
-using dandan_ops::detail::from_float;
-using dandan_ops::detail::pack_pair;
-
 constexpr int mla_latent = 512;
 constexpr int mla_qk = 576;
 constexpr int mla_partial_stride = mla_latent + 4;
@@ -27,11 +10,18 @@ constexpr int mla_max_splits = 2048 / 64;
 constexpr int mla_heads_per_tile = 16;
 constexpr int mla_keys_per_tile = 32;
 constexpr int mla_stride = mla_qk + 8;
-constexpr int mla_sparse_smem = (mla_heads_per_tile + mla_keys_per_tile) * mla_stride * sizeof(__nv_bfloat16);
+template<int CachedQ>
+constexpr int mla_sparse_smem = (mla_heads_per_tile * (mla_stride - CachedQ)
+                                 + mla_keys_per_tile * mla_stride) * sizeof(__nv_bfloat16);
+
+__device__ __forceinline__ void mla_ldmatrix_x2(uint32_t& lo, uint32_t& hi, uint32_t address) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
+                 : "=r"(lo), "=r"(hi) : "r"(address));
+}
 
 // Each CTA reuses a gathered KV tile across 16 query heads. Warps first
 // partition the score columns, then partition the latent output columns.
-template<bool Paged>
+template<bool Paged, int CachedQ = 0>
 __global__ void __launch_bounds__(128) sparse_mla_tensorcore(
     const __nv_bfloat16* q, const __nv_bfloat16* kv, __nv_bfloat16* out, float* partial,
     const int* ids, const int* tables, const int* lengths,
@@ -39,6 +29,10 @@ __global__ void __launch_bounds__(128) sparse_mla_tensorcore(
     int width, int page_size, int pages, float scale) {
     using T = __nv_bfloat16;
     constexpr int heads_tile = mla_heads_per_tile, keys_tile = mla_keys_per_tile, stride = mla_stride;
+    constexpr int q_stride = stride - CachedQ;
+    constexpr int cached_stride = CachedQ + 8;
+    constexpr int cached_fragments = CachedQ / 16;
+    constexpr int tail_vectors = (mla_qk - CachedQ) / 8;
     constexpr int output_tiles = mla_latent / 4 / 16;
     constexpr int prob_stride = keys_tile + 8;
 
@@ -58,18 +52,38 @@ __global__ void __launch_bounds__(128) sparse_mla_tensorcore(
 
     extern __shared__ __align__(16) unsigned char storage[];
     auto* qs = reinterpret_cast<T*>(storage);
-    auto* ks = qs + heads_tile * stride;
+    auto* ks = qs + heads_tile * q_stride;
     __shared__ int64_t offsets[keys_tile];
     __shared__ float logits[heads_tile][keys_tile];
     __shared__ __align__(16) T probabilities[heads_tile][prob_stride];
     __shared__ float running_max[heads_tile], running_sum[heads_tile], correction[heads_tile];
 
     constexpr int vectors = mla_qk / 8;
-    for (int v = tid; v < heads_tile * vectors; v += blockDim.x) {
-        const int row = v / vectors, col = (v % vectors) * 8;
+    uint32_t q_fragments[cached_fragments > 0 ? cached_fragments : 1][4];
+    if constexpr (CachedQ > 0) {
+        // Temporarily stage the cached part in the storage later used by KV.
+        constexpr int cached_vectors = CachedQ / 8;
+        for (int v = tid; v < heads_tile * cached_vectors; v += blockDim.x) {
+            const int row = v / cached_vectors, col = (v % cached_vectors) * 8;
+            const int head = first_head + row;
+            *reinterpret_cast<uint4*>(qs + row * cached_stride + col) = head < heads
+                ? *reinterpret_cast<const uint4*>(q + (size_t(query) * heads + head) * mla_qk + col)
+                : make_uint4(0, 0, 0, 0);
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int fragment = 0; fragment < cached_fragments; ++fragment) {
+            auto& a = q_fragments[fragment];
+            ldmatrix_x4(a[0], a[1], a[2], a[3], shared_address(
+                qs + (row8 + (matrix & 1) * 8) * cached_stride + fragment * 16 + (matrix >> 1) * 8));
+        }
+        __syncthreads();
+    }
+    for (int v = tid; v < heads_tile * tail_vectors; v += blockDim.x) {
+        const int row = v / tail_vectors, col = (v % tail_vectors) * 8;
         const int head = first_head + row;
-        *reinterpret_cast<uint4*>(qs + row * stride + col) = head < heads
-            ? *reinterpret_cast<const uint4*>(q + (size_t(query) * heads + head) * mla_qk + col)
+        *reinterpret_cast<uint4*>(qs + row * q_stride + col) = head < heads
+            ? *reinterpret_cast<const uint4*>(q + (size_t(query) * heads + head) * mla_qk + CachedQ + col)
             : make_uint4(0, 0, 0, 0);
     }
     if (tid < heads_tile) {
@@ -110,13 +124,22 @@ __global__ void __launch_bounds__(128) sparse_mla_tensorcore(
         __syncthreads();
 
         float score[4] = {};
+        #pragma unroll
+        for (int fragment = 0; fragment < cached_fragments; ++fragment) {
+            const auto& a = q_fragments[fragment];
+            uint32_t b0, b1;
+            mla_ldmatrix_x2(b0, b1, shared_address(
+                ks + (warp * 8 + row8) * stride + fragment * 16 + (matrix & 1) * 8));
+            mma_m16n8k16<T>(score[0], score[1], score[2], score[3], a[0], a[1], a[2], a[3], b0, b1);
+        }
         #pragma unroll 4
-        for (int k = 0; k < mla_qk; k += 16) {
+        for (int k = CachedQ; k < mla_qk; k += 16) {
             uint32_t a0, a1, a2, a3, b0, b1;
             ldmatrix_x4(a0, a1, a2, a3, shared_address(
-                qs + (row8 + (matrix & 1) * 8) * stride + k + (matrix >> 1) * 8));
-            ldmatrix_x2(b0, b1, shared_address(
-                ks + (warp * 8 + row8) * stride + k + (matrix & 1) * 8));            mma_m16n8k16<T>(score[0], score[1], score[2], score[3], a0, a1, a2, a3, b0, b1);
+                qs + (row8 + (matrix & 1) * 8) * q_stride + k - CachedQ + (matrix >> 1) * 8));
+            mla_ldmatrix_x2(b0, b1, shared_address(
+                ks + (warp * 8 + row8) * stride + k + (matrix & 1) * 8));
+            mma_m16n8k16<T>(score[0], score[1], score[2], score[3], a0, a1, a2, a3, b0, b1);
         }
         constexpr float log2e = 1.4426950408889634f;
         #pragma unroll

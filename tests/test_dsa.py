@@ -81,11 +81,12 @@ def test_sparse_cuda_prefill_and_paged_decode(topk, heads):
 
 
 @cuda
-def test_sparse_decode_graph_replays_live_indices_and_lengths():
-    q = torch.zeros(1, 16, 576, dtype=torch.bfloat16, device="cuda")
+@pytest.mark.parametrize("heads,topk", [(16, 16), (128, 2048)])
+def test_sparse_decode_graph_replays_live_indices_and_lengths(heads, topk):
+    q = torch.zeros(1, heads, 576, dtype=torch.bfloat16, device="cuda")
     kv = torch.ones(2, 16, 576, dtype=q.dtype, device=q.device)
     kv[1].fill_(2)
-    ids = torch.full((1, 16), -1, dtype=torch.int32, device=q.device)
+    ids = torch.full((1, topk), -1, dtype=torch.int32, device=q.device)
     ids[0, 0] = 0
     table = torch.tensor([[1, 0]], dtype=torch.int32, device=q.device)
     lengths = torch.tensor([32], dtype=torch.int32, device=q.device)
@@ -140,3 +141,20 @@ def test_bf16_indexer_fused_scores_match_fp32():
                                    query_start=start, topk=19)
         actual = ops.dsa_indexer(q, k, weights, query_start=start, topk=19)
         torch.testing.assert_close(actual.cpu(), expected)
+
+@cuda
+@pytest.mark.parametrize("batch", [1, 2, 4, 8])
+def test_v32_decode_full_topk_split_matches_reference(batch):
+    torch.manual_seed(53)
+    page_size, pages, heads, topk = 64, 37, 128, 2048
+    device = "cuda"
+    q = torch.randn(batch, heads, 576, device=device, dtype=torch.bfloat16)
+    kv = torch.randn(pages, page_size, 576, device=device, dtype=q.dtype)
+    table = torch.stack([torch.randperm(pages, device=device, dtype=torch.int32) for _ in range(batch)])
+    ids = torch.stack([torch.randperm(pages * page_size, device=device, dtype=torch.int32)[:topk]
+                       for _ in range(batch)])
+    ids[:, 121:133] = -1
+    lengths = torch.full((batch,), pages * page_size - 23, device=device, dtype=torch.int32)
+    actual = ops.sparse_mla_decode(q, kv, ids, table, lengths, backend="cuda")
+    expected = ops.sparse_mla_decode(q, kv, ids, table, lengths, backend="torch")
+    torch.testing.assert_close(actual, expected, atol=4e-3, rtol=8e-3)

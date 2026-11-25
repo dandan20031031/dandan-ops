@@ -74,8 +74,20 @@ at::Tensor sparse_mla(const at::Tensor& q, const at::Tensor& kv, const at::Tenso
     const bool tensorcore = heads >= 16 && topk >= 16 &&
         reinterpret_cast<uintptr_t>(q.const_data_ptr()) % 16 == 0 &&
         reinterpret_cast<uintptr_t>(kv.const_data_ptr()) % 16 == 0;
-    const int tokens_per_split = Paged ? (tensorcore ? (batch == 1 ? 64 : 128) : 256)
-                                       : std::max(1, topk);
+    // Profiled on the 84-SM SM120 part for DeepSeek V3.2's 128-head shape.
+    bool cache_q = false;
+    if (Paged && tensorcore && major == 12 && heads == 128 && topk == max_topk &&
+            (batch == 1 || batch == 2 || batch == 4 || batch == 8)) {
+        int minor = 0, multiprocessors = 0;
+        C10_CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, q.get_device()));
+        C10_CUDA_CHECK(cudaDeviceGetAttribute(&multiprocessors, cudaDevAttrMultiProcessorCount, q.get_device()));
+        cache_q = minor == 0 && multiprocessors == 84;
+    }
+    int tokens_per_split = std::max(1, topk);
+    if constexpr (Paged) {
+        tokens_per_split = tensorcore && batch == 1 ? 64 : tensorcore ? 128 : 256;
+        if (cache_q) tokens_per_split = batch == 1 ? 128 : batch == 2 ? 256 : 384;
+    }
     const int splits = std::max(1, (topk + tokens_per_split - 1) / tokens_per_split);
     at::Tensor scratch;
     float* partial = nullptr;
@@ -94,12 +106,21 @@ at::Tensor sparse_mla(const at::Tensor& q, const at::Tensor& kv, const at::Tenso
     if (tensorcore) {
         constexpr int tile = dandan_flash::mla_heads_per_tile;
         const auto blocks = batch * queries * ((heads + tile - 1) / tile);
-        constexpr auto shared_memory = dandan_flash::mla_sparse_smem;
-        C10_CUDA_CHECK(cudaFuncSetAttribute(dandan_flash::sparse_mla_tensorcore<Paged>,
-                                           cudaFuncAttributeMaxDynamicSharedMemorySize, shared_memory));
-        dandan_flash::sparse_mla_tensorcore<Paged><<<dim3(blocks, splits), 128, shared_memory, stream>>>(
-            query, cache, output, partial, ids, page_ids, context_lens, heads, queries,
-            capacity, query_start, topk, tokens_per_split, width, block_size, kv.size(0), float(scale));
+        auto launch = [&](auto kernel, int shared_memory) {
+            C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shared_memory));
+            kernel<<<dim3(blocks, splits), 128, shared_memory, stream>>>(
+                query, cache, output, partial, ids, page_ids, context_lens, heads, queries,
+                capacity, query_start, topk, tokens_per_split, width, block_size, kv.size(0), float(scale));
+        };
+        if (cache_q) {
+            constexpr int cached_q = 384;
+            auto kernel = dandan_flash::sparse_mla_tensorcore<true, cached_q>;
+            C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                               cudaSharedmemCarveoutMaxShared));
+            launch(kernel, dandan_flash::mla_sparse_smem<cached_q>);
+        } else {
+            launch(dandan_flash::sparse_mla_tensorcore<Paged>, dandan_flash::mla_sparse_smem<0>);
+        }
     } else {
         dandan_flash::decode<__nv_bfloat16, latent_dim, Paged, qk_dim, true>
             <<<dim3(rows, splits), 128, 0, stream>>>(

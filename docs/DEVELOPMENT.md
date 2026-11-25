@@ -117,6 +117,11 @@ KV 写入、分配、所有权和 stream 顺序由引擎负责。尚未实现分
 CUDA 调度将各专家的输出 tile 数做前缀和，再让每个 CTA 按 grid stride 处理全局 tile。
 CTA 通过行 tile 前缀和定位专家。完整行块使用 `32 × 64 × 64` tile，剩余不超过 16 行时
 使用 `16 × 64 × 64` tile，两者复用普通 GEMM 的流水线。
+SM120 上，权重尺寸在 L2 容量内、平均每专家至少 64 行、K/N 对齐并能填满两批 CTA 时，
+可选用 `32 × 128 × 64` tile、两级 TMA 和独立 producer warp。
+A 和权重分别使用同一份覆盖完整张量的 TMA 描述符，路由只修改 tile 坐标。
+mbarrier 管理缓冲区的读写，CTA 跨 tile 复用流水阶段，BF16 写回使用成对存储。
+
 偏移值在设备上校验，CUDA 违规输入触发异步设备断言。CUDA Graph replay 可在固定形状和
 地址下使用更新后的偏移。PyTorch 后端提供逐专家参考与 autograd。
 

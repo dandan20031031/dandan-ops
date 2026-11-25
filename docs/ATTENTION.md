@@ -187,6 +187,10 @@ BF16 Tensor Core，online softmax 和 split-K 合并使用 FP32。小 head 数�
 未对齐的输入保留标量 CUDA 路径。CUDA 的 Tensor Core PV 将 tile 内 softmax 权重舍入为 BF16
 后参与乘法，因此和 PyTorch FP32 参考允许有舍入差异。
 
+在 84 SM 的 SM120 上，128-head、top-k 2048 的 decode 对已测的 batch 1/2/4/8 使用
+寄存器缓存部分 Q，减少每个 block 的 shared memory，并分别按 128/256/384/384 个候选
+切分 KV。RTX 5080 上 CUDA occupancy API 给出的驻留上限从每 SM 1 个 block 提高到 2 个。
+
 模型负责投影、RoPE、缓存写入和调度。项目尚未支持官方 FP8 Indexer/KV 格式，完整
 DeepSeek V3.2 模型也尚未验证。运行 `python -m benchmarks.bench_dsa` 可复现 Attention、
 Indexer 与组合路径的算子计时。

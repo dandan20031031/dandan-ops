@@ -69,7 +69,7 @@ __device__ __forceinline__ void load_tile(
 template<typename T, int BM, int WARPS_N, typename Pipeline>
 __device__ __forceinline__ void compute_tile_pipeline(
     T* C, int M, int N, int K, int off_m, int off_n, uint32_t base, Pipeline launch) {
-    constexpr int BN = Pipeline::kBlockN, BK = Pipeline::kBlockK, STAGES = Pipeline::kStages;
+    constexpr int BN = Pipeline::kBlockN, BK = Pipeline::kBlockK;
     constexpr int WM = 16;
     constexpr int WN = BN / WARPS_N;
     const int tid = threadIdx.x, warp = tid / 32, lane = tid & 31;
@@ -85,7 +85,7 @@ __device__ __forceinline__ void compute_tile_pipeline(
     launch.begin(stages);
     for (int stage = 0; stage < stages; ++stage) {
         launch.advance(stage, stages);
-        const uint32_t offset = (stage % STAGES) * Pipeline::kStageBytes;
+        const uint32_t offset = launch.stage_offset(stage);
         #pragma unroll
         for (int k = 0; k < BK / 16; ++k) {
             ldmatrix_x4(af[k], (a_thread + offset) ^ (k * 32));
@@ -103,16 +103,26 @@ __device__ __forceinline__ void compute_tile_pipeline(
         for (int k = 0; k < BK / 16; ++k)
             #pragma unroll
             for (int n = 0; n < WN / 8; ++n) mma<T>(af[k], bf[k][n], acc[n]);
-        __syncthreads(); // all readers finished before this stage can be reused
+        launch.finish(stage);
     }
     #pragma unroll
     for (int n = 0; n < WN / 8; ++n) {
         const int row = off_m + warp_m * WM + lane / 4;
         const int col = off_n + warp_n * WN + n * 8 + (lane % 4) * 2;
-        if (row < M && col < N) C[int64_t(row) * N + col] = from_float<T>(acc[n][0]);
-        if (row < M && col + 1 < N) C[int64_t(row) * N + col + 1] = from_float<T>(acc[n][1]);
-        if (row + 8 < M && col < N) C[int64_t(row + 8) * N + col] = from_float<T>(acc[n][2]);
-        if (row + 8 < M && col + 1 < N) C[int64_t(row + 8) * N + col + 1] = from_float<T>(acc[n][3]);
+        if constexpr (Pipeline::kPackedStore) {
+            // This path is used only for BF16 and complete, even-width N tiles.
+            if (row < M)
+                *reinterpret_cast<__nv_bfloat162*>(C + int64_t(row) * N + col) =
+                    __floats2bfloat162_rn(acc[n][0], acc[n][1]);
+            if (row + 8 < M)
+                *reinterpret_cast<__nv_bfloat162*>(C + int64_t(row + 8) * N + col) =
+                    __floats2bfloat162_rn(acc[n][2], acc[n][3]);
+        } else {
+            if (row < M && col < N) C[int64_t(row) * N + col] = from_float<T>(acc[n][0]);
+            if (row < M && col + 1 < N) C[int64_t(row) * N + col + 1] = from_float<T>(acc[n][1]);
+            if (row + 8 < M && col < N) C[int64_t(row + 8) * N + col] = from_float<T>(acc[n][2]);
+            if (row + 8 < M && col + 1 < N) C[int64_t(row + 8) * N + col + 1] = from_float<T>(acc[n][3]);
+        }
     }
 }
 
@@ -122,6 +132,7 @@ struct AsyncTilePipeline {
     static constexpr int kBlockN = Tile::kBlockN;
     static constexpr int kBlockK = Tile::kBlockK;
     static constexpr int kStages = Tile::kStages;
+    static constexpr bool kPackedStore = false;
     static constexpr int kStageBytes = Tile::kStageBytes;
     static constexpr int threads = Tile::kThreads;
     const T* a;
@@ -129,8 +140,12 @@ struct AsyncTilePipeline {
     int m, n, k, off_m, off_n;
     uint32_t base;
 
+    __device__ __forceinline__ uint32_t stage_offset(int stage) const {
+        return (stage % kStages) * kStageBytes;
+    }
+
     __device__ __forceinline__ void load(int stage) const {
-        const uint32_t offset = base + (stage % kStages) * kStageBytes;
+        const uint32_t offset = base + stage_offset(stage);
         load_tile<T, BM, threads>(offset, a, m, k, off_m, stage * kBlockK, threadIdx.x);
         load_tile<T, kBlockN, threads>(
             offset + BM * kBlockK * int(sizeof(T)), b, n, k, off_n, stage * kBlockK, threadIdx.x);
@@ -145,6 +160,8 @@ struct AsyncTilePipeline {
         cp_async_wait_group_1();
         __syncthreads();
     }
+
+    __device__ __forceinline__ void finish(int) const { __syncthreads(); }
 };
 
 template<typename T, int BM, int WARPS_N = default_warps_n<BM>>

@@ -97,3 +97,33 @@ def test_moe_graph_replay_changes_expert_assignments():
     graph.replay()
     torch.testing.assert_close(output, _moe_oracle(x, gate_up, down, ids, scores),
                                atol=5e-3, rtol=2e-2)
+
+
+@cuda_only
+@torch.inference_mode()
+def test_grouped_gemm_sm120_tma_persistent_graph(monkeypatch):
+    if torch.cuda.get_device_capability() != (12, 0):
+        pytest.skip("SM120 TMA required")
+    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_bf16_reduced_precision_reduction", False)
+    # 17 K stages change the ring-buffer slot on every persistent tile.
+    # The tile count exceeds two CTAs per SM, exercising cross-tile reuse.
+    sm_count = torch.cuda.get_device_properties("cuda").multi_processor_count
+    rows = max(1025, ((2 * sm_count + 7) // 8) * 32 + 1)
+    x = torch.randn(rows, 1088, device="cuda", dtype=torch.bfloat16)
+    weight = _weights(4, 1024, 1088, x.device)
+    offsets = torch.tensor([0, 0, rows // 2 + 1, rows // 2 + 1, rows], device=x.device, dtype=torch.int32)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        actual = ops.grouped_gemm(x, weight, offsets, backend="cuda")
+    stream.synchronize()
+    expected = ops.grouped_gemm(x, weight, offsets, backend="torch")
+    torch.testing.assert_close(actual, expected, atol=4e-3, rtol=1e-2)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        output = ops.grouped_gemm(x, weight, offsets, backend="cuda")
+    offsets.copy_(torch.tensor([0, 129, 255, 640, rows], device=x.device, dtype=torch.int32))
+    graph.replay()
+    expected = ops.grouped_gemm(x, weight, offsets, backend="torch")
+    torch.testing.assert_close(output, expected, atol=4e-3, rtol=1e-2)
