@@ -96,3 +96,52 @@ def dequantize_int4(packed, scales, zeros, original_k, group_size=64):
         out[:, start:end] = (q[:, start:end] - zeros[:, group].float().unsqueeze(1)) \
             * scales[:, group].unsqueeze(1)
     return out
+
+
+def from_gptq(qweight, scales, qzeros, *, group_size=128, g_idx=None, zeros_offset=0):
+    """Convert GPTQ checkpoint tensors to the library INT4 storage contract.
+
+    GPTQ layout: ``qweight`` int32 ``[K/8, N]`` (8 K-values per word, low nibble
+    first), ``scales`` ``[K/g, N]``, ``qzeros`` int32 ``[K/g, ceil(N/8)]`` (8
+    N-values per word). The library layout is ``packed [N, K/8]``, ``scales [N,
+    K/g]`` FP32, ``zeros [N, K/g]`` int32. Because both pack 8 consecutive K
+    values low-nibble-first, ``qweight`` converts by a pure transpose.
+
+    ``zeros_offset`` corrects checkpoints that store ``zero - 1`` (legacy
+    AutoGPTQ); pass 1 for those, 0 (default) for direct zero points. ``g_idx``
+    with a non-identity permutation (desc_act) is rejected: it needs per-column
+    group indirection in the kernel, so use a desc_act=False checkpoint.
+    """
+    _check_group_size(group_size)
+    if not isinstance(qweight, torch.Tensor) or qweight.dtype != torch.int32 or qweight.ndim != 2:
+        raise TypeError("qweight must be a 2D int32 tensor [K/8, N]")
+    if not isinstance(scales, torch.Tensor) or scales.ndim != 2 or not scales.is_floating_point():
+        raise TypeError("scales must be a 2D floating tensor [K/g, N]")
+    if not isinstance(qzeros, torch.Tensor) or qzeros.dtype != torch.int32 or qzeros.ndim != 2:
+        raise TypeError("qzeros must be a 2D int32 tensor [K/g, ceil(N/8)]")
+    k_words, n = qweight.shape
+    original_k = k_words * 8
+    if original_k % group_size:
+        raise ValueError("in_features must be divisible by group_size for GPTQ conversion")
+    groups = original_k // group_size
+    if scales.shape != (groups, n):
+        raise ValueError("scales shape must be [K/g, N]")
+    if qzeros.shape != (groups, (n + 7) // 8):
+        raise ValueError("qzeros shape must be [K/g, ceil(N/8)]")
+    if qweight.device != scales.device or qweight.device != qzeros.device:
+        raise ValueError("GPTQ tensors must share a device")
+    if g_idx is not None:
+        if not isinstance(g_idx, torch.Tensor) or g_idx.numel() != original_k:
+            raise ValueError("g_idx must have K elements")
+        identity = torch.arange(original_k, device=g_idx.device, dtype=g_idx.dtype)
+        if not torch.equal(g_idx.to(identity.dtype), identity):
+            raise NotImplementedError(
+                "desc_act (non-identity g_idx) is not supported; use a desc_act=False checkpoint")
+
+    packed = qweight.t().contiguous()
+    sc = scales.t().to(torch.float32).contiguous()
+    z = torch.stack([(qzeros >> (4 * nibble)) & 0xF for nibble in range(8)], dim=-1)
+    z = z.reshape(groups, -1)[:, :n]
+    z = (z.to(torch.int32) + int(zeros_offset)).t().contiguous()
+    validate_int4_state(packed, sc, z, original_k, group_size)
+    return packed, sc, z

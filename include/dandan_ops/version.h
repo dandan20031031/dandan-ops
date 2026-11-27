@@ -11,6 +11,6 @@
 // Python layer.
 namespace dandan_ops {
 
-constexpr long long kContractVersion = 2;
+constexpr long long kContractVersion = 4;
 
 }  // namespace dandan_ops

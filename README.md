@@ -3,9 +3,9 @@
 [![CPU tests](https://github.com/dandan20031031/dandan-ops/actions/workflows/tests.yml/badge.svg)](https://github.com/dandan20031031/dandan-ops/actions/workflows/tests.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-面向模型推理的 PyTorch CUDA 算子库：BF16/FP16 GEMM、BF16 MoE、GQA Attention，
-以及 Norm/Softmax。将实验 kernel 封装为可安装、可调用、可验证的算子，保留显式后端选择、
-数值约定和可复核的性能数据。
+面向模型推理的 PyTorch CUDA 算子库，提供 BF16/FP16 GEMM、INT4 W4A16、
+MoE、GQA Attention、Gated DeltaNet（GDN）和融合小算子。公开接口提供显式后端选择，
+数值约定和基准复现入口随源码维护。
 
 **当前实机验证：RTX 5080 / SM120，Windows，Python 3.13.9，PyTorch 2.9.1+cu128，
 CUDA Toolkit 12.8，Visual Studio 2022 MSVC 14.44。** Linux 和其他 GPU 尚未实机验证。
@@ -17,19 +17,21 @@ CUDA Toolkit 12.8，Visual Studio 2022 MSVC 14.44。** Linux 和其他 GPU 尚�
 |---|---|
 | BF16/FP16 GEMM | `mma.sync` / `ldmatrix` / `cp.async`，尾块屏蔽；原生 Linear `[N,K]` 权重布局 |
 | TMA GEMM | TMA + mbarrier 流水线，FP32 累加、按输入 dtype 写回；当前验证 SM120 |
-| BF16 MoE | Grouped GEMM、SwiGLU 专家 FFN、top-k 路由打包及 FP32 加权汇总 |
-| Attention | FP16/BF16、D64/128/256、GQA；dense、packed 变长 prefill、直接读取分页 KV 的 decode；causal/滑窗/softcap |
+| MoE | BF16 Grouped GEMM、SwiGLU 专家 FFN、top-k 路由及归一化、token 重排与 FP32 加权汇总 |
+| Attention | FP16/BF16、D64/128/256、GQA，支持 dense、packed prefill 和分页 KV decode，以及 causal、滑窗和 softcap |
+| DSA / sparse MLA | DSA indexer、sparse MLA prefill 与 decode |
 | Norm / Softmax | FP16/BF16/FP32 RMSNorm，FP32 LayerNorm/Softmax；梯度需求回退 PyTorch |
-| 融合小算子 | FP16/BF16 残差 + RMSNorm、SiLU × Mul；明确舍入约定，不修改输入 |
+| 融合小算子 | FP16/BF16 残差 + RMSNorm、SiLU × Mul；Qwen3.6 zero-centered/gated RMSNorm、sigmoid × Mul；明确舍入约定，不修改输入 |
 | 数据算子 | `embedding`、`residual_add`、`rope`（split-half，支持 partial rotary 与位置偏移） |
 | 采样 | GPU 内 `sample`（greedy，可进 CUDA Graph）；temperature/top-k/top-p 走 PyTorch 参考 |
-| 量化存储 | `pack_int4` / `QuantizedLinear` 契约（W4A16 CUDA 内核待接） |
-| 能力查询 | `capabilities()` 返回 JSON，`contract_version` 在加接口时递增 |
-| 后端选择 | `auto` + 显式后端；98 条离线路由严格匹配设备、版本和精确形状 |
+| INT4 W4A16 | BF16 激活、INT4 权重，支持 `QuantizedLinear`、GPTQ 转换和按专家缓存 slot 间接寻址的 Grouped GEMM |
+| GDN | BF16 因果卷积、recurrent decode 和 chunked prefill，原地更新卷积与 FP32 recurrent state |
+| 能力查询 | `capabilities()` 返回 JSON，当前扩展契约版本为 4 |
+| 后端选择 | `auto` 与显式后端，49 条 FP16 GEMM 离线路由匹配设备、工具链版本和精确形状 |
 
-Attention 新增独立分页 decode 接口，读取物理 KV 页；KV 分配、写入和请求归属继续由引擎负责。
-变长 prefill 使用 packed 布局。三种接口与 Graph metadata 更新约定见 [Attention 接入说明](docs/ATTENTION.md)。
-当前尚未接入推理引擎，也未验证 Qwen3.5 完整模型生成。
+分页 Attention decode 直接读取物理 KV 页，页的分配、写入和请求归属由引擎负责。
+变长 prefill 使用 packed 布局。接口形状和 Graph metadata 更新约定见 [Attention 接入说明](docs/ATTENTION.md)。
+Qwen3.6 相关验证覆盖算子输出和状态更新，完整模型生成仍待引擎接入验证。
 
 ## 安装
 
@@ -40,6 +42,7 @@ cd dandan-ops
 
 扩展在安装时编译，import 不触发 JIT。
 PyTorch 的 CUDA 版本需与本地 Toolkit 匹配；当前验证组合为 cu128 / CUDA 12.8。
+从旧版本源码更新后需要重新编译扩展，以匹配契约版本 4。
 
 ### Windows / RTX 5080
 
@@ -132,15 +135,26 @@ activated = ops.silu_and_mul(normalized, summed)
 执行信息会说明后端、回退原因及输入复制；Attention 通过 `flash_attention_execution_info`
 查询。数值、空输入、布局和发布验证约定见 [小算子接口](docs/DEVELOPMENT.md#normsoftmax-与融合小算子)。
 
+### W4A16 与 GDN
+
+- `w4a16_gemm` 使用 BF16 激活和打包的 INT4 权重。CUDA 对 M≤8 使用 GEMV，
+  对 8<M≤256 使用融合反量化与 MMA，更大的 M 分块反量化后调用 BF16 GEMM。
+  `from_gptq` 转换常规分组 GPTQ 权重，当前范围为无 activation reorder 的布局。
+- `moe_router_topk` 提供专家 ID 和归一化权重，`moe_permute` 和 `moe_combine` 负责 token 重排和输出汇总。
+  `grouped_gemm_w4a16` 读取 GPU 常驻权重 slot，调用方负责专家权重的搬运和缓存管理。
+- `GDNState` 分配 BF16 卷积状态与 FP32 recurrent state。
+  `gdn_conv_update` 和 `gdn_recurrent` 原地更新 decode 状态，CUDA 测试覆盖 Graph replay。
+  `gdn_causal_conv` 支持 packed 变长卷积，`gdn_chunk_prefill` 通过 PyTorch 张量运算和矩阵乘更新 recurrent state。
+  后者的 packed 路径在主机端读取序列边界，需要在 CUDA Graph 外运行。
+
 ## 性能与验证
 
 实测区分单算子、完整 forward 和实际生成循环，不把 microbenchmark 倍率当成端到端收益。
 
 详见 [基准与复现](docs/BENCHMARKS.md)。原始测量报告不随仓库分发，只保留结论与复现入口；
 运行时只读取 `dandan_ops/profiles/` 中的后端路由表。
-当前完整回归为 **380 passed，无 skipped**（本机沙箱另有 3 项扩展发现用例需要可创建的临时目录）；
-135 项 Attention 测试及 sanitizer 范围
-见 [接入说明](docs/ATTENTION.md)。ABI 发现测试覆盖 Windows/Linux 文件命名。
+当前 Windows / RTX 5080 全量回归为 **565 passed，无 skipped**，包含扩展文件发现测试。
+Attention 测试与 sanitizer 验证范围见 [接入说明](docs/ATTENTION.md)。
 已有 CUDA 测试覆盖尾块、未对齐输入、非默认 stream、CUDA Graph、数值契约、KV 隔离和异常恢复，
 以及 Norm/Softmax 数值回归、梯度回退和 FP16/BF16 融合；小型 Qwen3 prefill 与三步缓存 decode
 也在覆盖范围内。构建和 wheel 验证命令见 [贡献说明](CONTRIBUTING.md)。
@@ -156,12 +170,10 @@ activated = ops.silu_and_mul(normalized, summed)
 可在进程退出后清理；本机正在使用的 `dandan_ops/_C` 扩展应保留，删除后需重新编译。
 旧测量、旧文档和清理前的构建产物已保存在项目外的本地 ZIP 归档中。
 
-## 常用算子的补充顺序
+## 后续接入
 
-现有 GEMM、Norm/融合和 dense/packed/paged Attention 已覆盖主要计算。
-下一步优先评估 **RoPE → KV cache 写入 → greedy argmax**，可复用引擎已有算法，
-围绕实际模型调用补齐接口。三者目前尚未作为本库公开算子提供；具体范围与验收见
-[算子补充评估](docs/DEVELOPMENT.md#常用算子补充评估)。
+优先补齐分页 KV 写入、分页多 query prefill 和设备端非 greedy 采样，再验证引擎调用。
+已有算子契约和接入边界见 [开发说明](docs/DEVELOPMENT.md#常用算子补充评估)。
 
 ## 项目结构
 
@@ -181,15 +193,16 @@ dandan-ops/
 │   ├── data.py              embedding / residual_add / rope
 │   ├── sampling.py          greedy 采样与参考实现
 │   ├── quantization.py      INT4 打包与校验
-│   ├── quantized_linear.py  W4A16 Linear 契约（当前为反量化基线）
+│   ├── quantized_linear.py  W4A16 Linear 与参考实现
+│   ├── gdn.py               GDN decode、prefill 与状态
 │   ├── capabilities.py      能力查询 JSON
-│   └── moe.py               BF16 Grouped GEMM 与 MoE FFN
+│   └── moe.py               Grouped GEMM、路由与 MoE FFN
 ├── include/dandan_ops/      CUDA kernel 实现
 │   ├── arch/                架构原语（mma / cp.async / TMA / mbarrier）
 │   ├── detail/              共用数值约定
 │   ├── elementwise/kernel/  逐元素与逐行算子（含 embedding / rope）
 │   ├── sampling/kernel/     归约算子（argmax）
-│   └── attention/ gemm/     其余算子族
+│   └── attention/ gemm/ moe/ gdn/  其余算子族
 ├── benchmarks/              benchmark 脚本（报告写入忽略的 build/benchmarks/）
 ├── tests/                   数值、边界与 Graph 测试
 ├── scripts/                 构建、路由选择、wheel 验证

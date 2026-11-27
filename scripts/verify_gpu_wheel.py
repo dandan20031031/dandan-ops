@@ -26,7 +26,7 @@ assert Path(ops.__file__).resolve().is_relative_to(Path(sys.argv[1]))
 assert "mini_engine" not in sys.modules
 assert torch.cuda.is_available(), "GPU release check requires CUDA"
 load_extension(required=True)
-assert torch.ops.dandan_ops.dandan_ops_contract_version() == 1
+contract_version = torch.ops.dandan_ops.dandan_ops_contract_version()
 with torch.inference_mode():
     for dtype in (torch.float16, torch.bfloat16):
         x = torch.full((2, 1024), 300., device="cuda", dtype=dtype)
@@ -89,7 +89,7 @@ ops.softmax(x).square().sum().backward()
 assert x.grad is not None and x.grad.isfinite().all()
 torch.cuda.synchronize()
 print(json.dumps({"gpu":torch.cuda.get_device_name(),"torch":str(torch.__version__),
-    "torch_cuda":torch.version.cuda,"elementwise_contract":1,"gemm_contract":1,"attention_contract":1,
+    "torch_cuda":torch.version.cuda,"contract_version":contract_version,
     "checks":["isolated wheel import","FP16/BF16 fused ops","RMS overflow","LayerNorm cancellation",
               "CUDA Graph","Softmax autograd fallback","GEMM FP16/BF16","BF16 Grouped GEMM","BF16 MoE FFN","Attention FP16/BF16 D256",
               "packed prefill","direct paged decode"]}))

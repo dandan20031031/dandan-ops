@@ -64,8 +64,7 @@ benchmark 在计时外用 profiler 确认自动后端、探测强制后端；可
 ## 验证范围
 
 回归测试包含 CPU/reference、数值契约、未对齐/尾块、stream 和 CUDA Graph。
-当前完整回归为 **380 passed，无 skipped**（本机沙箱另有 3 项扩展发现用例需要可创建的临时目录）；
-新增测试和 sanitizer 范围见
+当前完整回归计数见 [README](../README.md#性能与验证)，Attention 专项测试和 sanitizer 范围见
 [Attention 验证](ATTENTION.md#接入范围与复现)。
 小型 Qwen3 FP16/BF16 prefill 和三步缓存 decode 的 logits 在容差内、argmax 一致。
 GPU wheel 在独立安装目标及新进程中验证；复现命令见 [贡献说明](../CONTRIBUTING.md)。

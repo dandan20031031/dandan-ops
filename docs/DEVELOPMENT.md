@@ -8,7 +8,7 @@
 
 ## 架构扩展
 
-原生代码按算子族分为 `gemm`、`attention`、`elementwise` 和 `sampling`，并共用两个跨族层。分层参考
+原生代码按算子族分为 `gemm`、`attention`、`elementwise`、`sampling`、`moe` 和 `gdn`，并共用两个跨族层。分层参考
 [CUTLASS 3.x 的 Device 和 Kernel 接口](https://github.com/NVIDIA/cutlass/blob/main/media/docs/cpp/gemm_api_3x.md)。
 
 | 层 | 位置 | 职责 |
@@ -39,11 +39,11 @@ WGMMA 需要 `sm_90a` 编译目标，普通 `9.0` 目标适用于现有通用 ke
 |---|---|---|
 | 已提供 | `embedding`、`residual_add`、`rope` | 见下节契约；rope 为 split-half，支持 partial rotary |
 | 已提供 | `sample`（greedy） | GPU 内两阶段 argmax，可进 CUDA Graph；temperature/top-k/top-p 走 PyTorch 参考 |
-| 已提供 | `pack_int4`、`QuantizedLinear` | 存储契约固定，当前是反量化基线；W4A16 CUDA 内核待接 |
+| 已提供 | `pack_int4`、`from_gptq`、`QuantizedLinear` | 支持 BF16 激活的 W4A16 CUDA 路径和反量化参考 |
+| 已提供 | Qwen3.6 MoE / GDN | top-k 路由、token 重排与汇总、专家 slot W4A16、GDN decode 配合原地状态更新，以及 chunked prefill |
 | 待实现 | `kv_write_paged` / `kv_write_slots` / `kv_write_batch` | 分页 KV 写入，布局 `[pages, block_size, kv_heads, head_dim]`；引擎已校验 slot 唯一性 |
 | 待实现 | `attention_prefill_paged` | packed query 直接读分页历史（chunked/suffix prefill），metadata 为 int64 |
 | 待实现 | temperature/top-k/top-p 采样 | 需要 device RNG 状态才能进图，否则只能在图外调用 |
-| 待实现 | Qwen3.6 MoE / 混合线性注意力 | router top-k、token permute/combine、gated delta rule 与状态 plan |
 
 本轮不再把“新算子”塞进已有族的 if 链：保持形状的算子进 `elementwise` 族
 （`include/dandan_ops/elementwise/kernel/`），按行归约的算子进新的 `sampling` 族
@@ -61,10 +61,10 @@ WGMMA 需要 `sm_90a` 编译目标，普通 `9.0` 目标适用于现有通用 ke
 - `sample(logits, temperature=0, top_k=0, top_p=1)`：CUDA 只做 greedy，并列取最小下标、
   NaN 优先，返回 int64 且留在 GPU；其余参数走 PyTorch 参考。
 - `pack_int4` / `QuantizedLinear`：每 8 个连续 K 打包进一个 int32（低 nibble 在前），
-  每组一个 scale/zero，`zero=8` 表示对称；W4A16 内核接入后 `backend="cuda"` 才可用。
+  每组一个 scale/zero，`zero=8` 表示对称。BF16 CUDA 支持 `QuantizedLinear(…, backend="cuda")`。
 - `capabilities()` 返回 JSON 能力表；新增或变更接口时把
-  `include/dandan_ops/version.h` 的 `kContractVersion` 加一，引擎启动时用
-  `w4a16_contract_version()` 校验。
+  `include/dandan_ops/version.h` 的 `kContractVersion` 加一。扩展加载时用
+  `dandan_ops_contract_version()` 校验，当前值为 4。
 
 对照成熟推理库：[FlashInfer RoPE](https://docs.flashinfer.ai/api/rope.html)、
 [sampling](https://docs.flashinfer.ai/api/sampling.html)、[norm](https://docs.flashinfer.ai/api/norm.html)。

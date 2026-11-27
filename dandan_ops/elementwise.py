@@ -26,7 +26,9 @@ def _eps(value):
 
 def _validate(op, tensors, dim, eps):
     counts = {"softmax": 1, "rms_norm": 2, "layer_norm": 3,
-              "batch_norm_infer": 3, "residual_rms_norm": 3, "silu_and_mul": 2}
+              "batch_norm_infer": 3, "residual_rms_norm": 3, "silu_and_mul": 2,
+              "rms_norm_zero_centered": 2, "residual_rms_norm_zero_centered": 3,
+              "rms_norm_gated": 3, "sigmoid_mul": 2}
     if op not in counts:
         raise ValueError(f"unknown elementwise operator: {op}")
     if len(tensors) != counts[op]:
@@ -40,14 +42,24 @@ def _validate(op, tensors, dim, eps):
         dim = operator.index(dim)
         if not -max(1, x.ndim) <= dim < max(1, x.ndim):
             raise IndexError("softmax dim is out of range")
-    elif op == "silu_and_mul":
+    elif op in ("silu_and_mul", "sigmoid_mul"):
         if tensors[1].shape != x.shape or tensors[1].dtype != x.dtype:
             raise ValueError("gate and up must share shape and dtype")
+    elif op == "rms_norm_gated":
+        if x.ndim < 1 or x.shape[-1] == 0:
+            raise ValueError("normalization requires a non-empty last dimension")
+        gate = tensors[1]
+        if gate.shape != x.shape or gate.dtype != x.dtype:
+            raise ValueError("x and gate must share shape and dtype")
+        weight = tensors[2]
+        if weight.ndim != 1 or weight.numel() != x.shape[-1]:
+            raise ValueError("normalization parameters must be [D], matching the last dimension")
+        eps = _eps(eps)
     else:
         if x.ndim < 1 or x.shape[-1] == 0:
             raise ValueError("normalization requires a non-empty last dimension")
         weights = tensors[1:]
-        if op == "residual_rms_norm":
+        if op in ("residual_rms_norm", "residual_rms_norm_zero_centered"):
             residual = tensors[1]
             if residual.shape != x.shape or residual.dtype != x.dtype:
                 raise ValueError("x and residual must share shape and dtype")
@@ -85,7 +97,9 @@ def elementwise_execution_info(op, *tensors, dim=-1, eps=1e-5, backend="auto"):
         reason = "CUDA backend requires FP32"
     elif op == "rms_norm" and x.dtype == torch.float32 and x.shape[-1] % 4:
         reason = "FP32 CUDA RMSNorm requires D divisible by 4"
-    elif op in ("residual_rms_norm", "silu_and_mul") and x.dtype not in (torch.float16, torch.bfloat16):
+    elif op in ("residual_rms_norm", "silu_and_mul", "rms_norm_zero_centered",
+                "residual_rms_norm_zero_centered", "rms_norm_gated", "sigmoid_mul") \
+            and x.dtype not in (torch.float16, torch.bfloat16):
         reason = "fused CUDA backend requires FP16 or BF16"
     elif op == "rms_norm" and x.dtype not in (torch.float16, torch.bfloat16, torch.float32):
         reason = "CUDA RMSNorm requires FP16, BF16 or FP32"
@@ -118,6 +132,21 @@ def _cuda_inputs(info, tensors):
 def _rms_reference(x, weight, eps):
     work = x.float() if x.dtype in (torch.float16, torch.bfloat16) else x
     return (work * torch.rsqrt(work.square().mean(-1, keepdim=True) + eps)).to(x.dtype) * weight
+
+
+def _rms_zc_reference(x, weight, eps):
+    # Qwen3.6 zero-centered: norm in FP32, multiply (1+weight) in FP32, round once.
+    work = x.float() if x.dtype in (torch.float16, torch.bfloat16) else x
+    norm = work * torch.rsqrt(work.square().mean(-1, keepdim=True) + eps)
+    return (norm * (1.0 + weight.to(work.dtype))).to(x.dtype)
+
+
+def _rms_gated_reference(x, gate, weight, eps):
+    # norm rounded, * weight (dtype multiply), * silu(gate) in FP32, round once.
+    work = x.float() if x.dtype in (torch.float16, torch.bfloat16) else x
+    norm = (work * torch.rsqrt(work.square().mean(-1, keepdim=True) + eps)).to(x.dtype)
+    weighted = weight * norm
+    return (weighted.float() * torch.nn.functional.silu(gate.float())).to(x.dtype)
 
 
 def softmax(x, dim=-1, *, backend="auto"):
@@ -171,3 +200,49 @@ def silu_and_mul(gate, up, *, backend="auto"):
     if info["implementation"] == "torch":
         return torch.nn.functional.silu(gate) * up
     return torch.ops.dandan_ops.silu_and_mul(*_cuda_inputs(info, (gate, up)))
+
+
+def rms_norm_zero_centered(x, weight, eps=1e-6, *, backend="auto"):
+    """Qwen3.6 RMSNorm: norm(x) * (1 + weight), FP32 multiply rounded once.
+
+    Supports per-head normalization by viewing [T,H,D] as [T*H,D].
+    """
+    info = elementwise_execution_info("rms_norm_zero_centered", x, weight, eps=eps, backend=backend)
+    eps = _eps(eps)
+    if info["implementation"] == "torch":
+        return _rms_zc_reference(x, weight, eps)
+    a, w = _cuda_inputs(info, (x, weight))
+    return torch.ops.dandan_ops.rms_norm_zero_centered(
+        a.view(-1, x.shape[-1]), w, eps).view(x.shape)
+
+
+def residual_rms_norm_zero_centered(x, residual, weight, eps=1e-6, *, backend="auto"):
+    """Return (zero-centered RMSNorm(summed), summed), rounding x+residual first."""
+    info = elementwise_execution_info("residual_rms_norm_zero_centered", x, residual, weight,
+                                      eps=eps, backend=backend)
+    if info["implementation"] == "torch":
+        summed = x + residual
+        return _rms_zc_reference(summed, weight, _eps(eps)), summed
+    a, r, w = _cuda_inputs(info, (x, residual, weight))
+    normalized, summed = torch.ops.dandan_ops.residual_rms_norm_zero_centered(
+        a.view(-1, x.shape[-1]), r.view(-1, x.shape[-1]), w, _eps(eps))
+    return normalized.view(x.shape), summed.view(x.shape)
+
+
+def rms_norm_gated(x, gate, weight, eps=1e-6, *, backend="auto"):
+    """Gated RMSNorm (GDN output): norm(x) * weight * SiLU(gate)."""
+    info = elementwise_execution_info("rms_norm_gated", x, gate, weight, eps=eps, backend=backend)
+    eps = _eps(eps)
+    if info["implementation"] == "torch":
+        return _rms_gated_reference(x, gate, weight, eps)
+    a, g, w = _cuda_inputs(info, (x, gate, weight))
+    return torch.ops.dandan_ops.rms_norm_gated(
+        a.view(-1, x.shape[-1]), g.view(-1, x.shape[-1]), w, eps).view(x.shape)
+
+
+def sigmoid_mul(x, gate, *, backend="auto"):
+    """x * sigmoid(gate), rounding sigmoid to x.dtype before multiplication."""
+    info = elementwise_execution_info("sigmoid_mul", x, gate, backend=backend)
+    if info["implementation"] == "torch":
+        return x * torch.sigmoid(gate)
+    return torch.ops.dandan_ops.sigmoid_mul(*_cuda_inputs(info, (x, gate)))

@@ -5,7 +5,7 @@ import torch
 
 # Mirrors include/dandan_ops/version.h. The extension answers with a single
 # contract version, so one check covers every operator family.
-_CONTRACT_VERSION = 2
+_CONTRACT_VERSION = 4
 _loaded = False
 
 
@@ -38,7 +38,7 @@ def load_extension(required=False):
     try:
         contract = torch.ops.dandan_ops.dandan_ops_contract_version()
     except AttributeError as exc:
-        raise ImportError("stale dandan_ops binary: rebuild for contract version 1") from exc
+        raise ImportError(f"stale dandan_ops binary: rebuild for contract version {_CONTRACT_VERSION}") from exc
     if contract != _CONTRACT_VERSION:
         raise ImportError(f"incompatible dandan_ops contract {contract}; rebuild dandan_ops")
     _loaded = True

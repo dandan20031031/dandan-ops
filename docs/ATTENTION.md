@@ -19,7 +19,7 @@ online softmax。构建目标要求 SM80+；当前实机验证范围是 Windows 
 
 `backend="auto"` 按支持条件选择；`cuda` 严格调用自研 kernel；`torch` 强制参考路径。
 未命中自研 dtype/dimension 的 fallback 不代表对应模型已经完成接入或获得自研加速。
-加载的扩展需提供 `dandan_ops_contract_version()==1`；旧扩展需重新构建。
+当前扩展契约版本为 4，由 `dandan_ops_contract_version()` 查询。旧扩展需重新构建。
 
 公共选项：
 

@@ -169,8 +169,8 @@ python -m pip install -e '.[dev]' --no-build-isolation
 
 - 文件按族命名：`tests/test_<family>_...py`；CPU 可跑的用例不要加 `cuda_only`。
 - 公开 API 的冒烟用例放 `tests/test_dandan_ops_api.py`。
-- 当前基线：**380 passed，无 skipped**（本机沙箱另有 3 项扩展发现用例因临时目录权限无法运行）。
-- 运行：
+- 当前基线：Windows / RTX 5080 上 **565 passed，无 skipped**，含扩展文件发现测试。
+- 正常运行 `python -m pytest -q`。本机沙箱临时目录受限时使用：
 
 ```powershell
 python -m pytest -q -p no:cacheprovider -p no:tmpdir -p dsh_tmpdir_shim `
@@ -227,11 +227,22 @@ python -m pytest -q -p no:cacheprovider -p no:tmpdir -p dsh_tmpdir_shim `
 已实现：GEMM（cp.async + SM120 TMA）、grouped GEMM/MoE、dense/packed/paged attention、
 DSA indexer + sparse MLA、Norm/Softmax/融合小算子、embedding/residual_add/rope、
 greedy sample、INT4 打包与 `QuantizedLinear` 契约、`capabilities()`。
+Qwen3.6（qwen3_5_moe）小算子：zero-centered RMSNorm（`(1+weight)`、FP32 乘完 round）、
+residual 融合变体、gated RMSNorm（norm×weight×SiLU）、sigmoid_mul；16B 向量化 +
+小 D warp-per-row，DRAM-bound MBU 达本机流式天花板（~73%，对照 torch clone ~75%）。
+Qwen3.6 MoE：`moe_router_topk`（softmax top-8 重归一化）、`moe_permute`/`moe_combine`
+（O(n) dispatch + FP32 加权）、`moe_ffn` 重排。W4A16：`w4a16_gemm`（decode GEMV +
+prefill 反量化+GEMM）、`grouped_gemm_w4a16`（slot 间接寻址，CPU offload）、
+`QuantizedLinear` CUDA、`from_gptq` 转换。GDN（新族）：`gdn_conv_update`、
+`gdn_recurrent`（FP32 state 原地、l2norm/beta/g 融合、GVA）、`gdn_causal_conv`（varlen）、
+`gdn_chunk_prefill`（chunk64 UT transform，cuBLAS matmul）、`GDNState`。
+当前 packed chunk prefill 在主机上读取 `cu_seqlens`，需要在 CUDA Graph 外运行。
 
 待实现（按优先级）：
 
 1. `kv_write_paged` / `kv_write_slots` / `kv_write_batch` + `paged_attention` 原始 metadata 重载；
 2. `attention_prefill_paged`（packed query 读分页历史，int64 metadata）；
-3. `QuantizedLinear` 的 W4A16 CUDA 内核（GEMV + tensor-core）；
-4. temperature/top-k/top-p 采样（需要 device RNG 才能进图）；
-5. Qwen3.6 MoE / gated delta net 相关算子（router top-k、permute/combine、gdn_*）。
+3. temperature/top-k/top-p 采样（需要 device RNG 才能进图）；
+4. W4A16 大 M prefill 的 Marlin 式融合 mma（当前小 M≤256 用融合 dequant+mma、大 M 用反量化+BF16 GEMM）与 grouped 的 mma 路径；
+5. GDN chunk_prefill 的全融合 CUDA kernel（当前 matmul 走 cuBLAS）；
+6. 引擎线对接：`_ALIASES` 扩契约、GPTQ loader、ExpertCacheManager、`CONTRACT_VERSION` 对齐到 4。

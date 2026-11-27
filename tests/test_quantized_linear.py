@@ -42,8 +42,10 @@ def test_quantized_linear_validation():
         ops.QuantizedLinear(packed, scales[:, :0], zeros, 64)
     with pytest.raises(ValueError):
         ops.QuantizedLinear(packed, scales, zeros, 64, group_size=63)
-    with pytest.raises(NotImplementedError):
-        ops.QuantizedLinear(packed, scales, zeros, 64, backend="cuda")
+    # CUDA W4A16 is implemented; it constructs and rejects CPU activations.
+    layer_cuda = ops.QuantizedLinear(packed, scales, zeros, 64, backend="cuda")
+    with pytest.raises(ValueError):
+        layer_cuda(torch.randn(2, 64))
     layer = ops.QuantizedLinear(packed, scales, zeros, 64)
     with pytest.raises(ValueError):
         layer(torch.randn(2, 32))
@@ -53,7 +55,7 @@ def test_capabilities_reports_contract():
     import json
 
     report = json.loads(ops.capabilities())
-    assert report["contract_version"] == 2
+    assert report["contract_version"] == 4
     assert report["attention"]["head_dim"] == [64, 128, 256]
     assert "greedy" in report["sampling"]["modes"]
     assert report["data"]["rope_layout"] == "split_half"

@@ -8,6 +8,7 @@ not change.
 import torch
 
 from .quantization import dequantize_int4, validate_int4_state
+from .functional import w4a16_gemm
 
 
 class QuantizedLinear(torch.nn.Module):
@@ -19,9 +20,6 @@ class QuantizedLinear(torch.nn.Module):
         validate_int4_state(packed, scales, zeros, in_features, group_size)
         if backend not in ("torch", "cuda"):
             raise ValueError("backend must be torch or cuda")
-        if backend == "cuda":
-            raise NotImplementedError(
-                "the W4A16 CUDA kernel is not implemented yet; pass backend='torch'")
         self.in_features = int(in_features)
         self.out_features = packed.shape[0]
         self.group_size = group_size
@@ -48,5 +46,13 @@ class QuantizedLinear(torch.nn.Module):
     def forward(self, x):
         if x.shape[-1] != self.in_features:
             raise ValueError("input feature dimension does not match quantized Linear")
-        weight = self.dequantize().to(x.dtype)
-        return torch.nn.functional.linear(x, weight, self.bias)
+        flat = x.reshape(-1, self.in_features)
+        if self.backend == "cuda":
+            out = w4a16_gemm(flat, self.packed_weight, self.scales, self.zeros,
+                             self.group_size, backend="cuda")
+        else:
+            weight = self.dequantize().to(x.dtype)
+            out = torch.nn.functional.linear(flat, weight)
+        if self.bias is not None:
+            out = out + self.bias
+        return out.reshape(*x.shape[:-1], self.out_features)
