@@ -18,7 +18,8 @@
 namespace {
 
 using dandan_ops::data::embedding_kernel;
-using dandan_ops::data::rope_kernel;
+using dandan_ops::data::rope_qk_kernel;
+using dandan_ops::data::rope_qk_vec4_kernel;
 using dandan_elementwise::pointwise_add_fp32;
 using dandan_elementwise::pointwise_add_vec4_fp32;
 using dandan_elementwise::pointwise_kernel;
@@ -82,8 +83,10 @@ std::vector<at::Tensor> rope(const at::Tensor& q, const at::Tensor& k, const at:
     TORCH_CHECK(k.scalar_type() == q.scalar_type(), "rope q and k must share a dtype");
     TORCH_CHECK(q.size(0) == k.size(0) && q.size(2) == k.size(2),
                 "rope q and k must share tokens and head_dim");
-    TORCH_CHECK(cos.scalar_type() == at::kFloat && sin.scalar_type() == at::kFloat,
-                "rope cos/sin must be FP32 tables");
+    TORCH_CHECK(cos.scalar_type() == sin.scalar_type() &&
+                (cos.scalar_type() == at::kFloat || cos.scalar_type() == at::kHalf ||
+                 cos.scalar_type() == at::kBFloat16),
+                "rope cos/sin must share dtype (FP32/FP16/BF16)");
     TORCH_CHECK(cos.dim() == 2 && cos.sizes() == sin.sizes() && cos.size(0) == q.size(0),
                 "rope cos/sin must be [tokens, rotary_dim/2]");
     TORCH_CHECK(k.device() == q.device() && cos.device() == q.device() &&
@@ -96,7 +99,8 @@ std::vector<at::Tensor> rope(const at::Tensor& q, const at::Tensor& k, const at:
                 "rotary_dim must be a positive even value no larger than head_dim");
     TORCH_CHECK(head_dim <= 1024, "rope head_dim must be at most 1024");
     TORCH_CHECK(cos.size(1) * 2 == rotary, "cos/sin width must equal rotary_dim/2");
-    TORCH_CHECK(q.size(0) <= INT_MAX && head_dim <= INT_MAX && q.size(1) <= INT_MAX,
+    TORCH_CHECK(q.size(0) <= INT_MAX && head_dim <= INT_MAX &&
+                (q.size(1) + k.size(1)) <= INT_MAX,
                 "rope dimensions exceed the 32-bit index range");
     const c10::cuda::CUDAGuard guard(q.device());
     auto cos_table = cos.contiguous();
@@ -106,20 +110,42 @@ std::vector<at::Tensor> rope(const at::Tensor& q, const at::Tensor& k, const at:
     const auto stream = c10::cuda::getCurrentCUDAStream().stream();
     const int pairs = int(rotary / 2);
     const int cos_stride = int(cos_table.stride(0));
-    const int64_t tokens = q.size(0);
-    if (tokens == 0) return {out_q, out_k};
-    auto launch = [&](auto sample_type) {
-        using scalar_t = decltype(sample_type);
-        const dim3 grid_q(int(q.size(1)), int(tokens));
-        rope_kernel<scalar_t><<<grid_q, pairs, 0, stream>>>(
-            mut_ptr<scalar_t>(out_q), const_ptr<scalar_t>(q), const_ptr<float>(cos_table),
-            const_ptr<float>(sin_table), int(q.size(1)), int(head_dim), int(rotary),
-            cos_stride);
-        const dim3 grid_k(int(k.size(1)), int(tokens));
-        rope_kernel<scalar_t><<<grid_k, pairs, 0, stream>>>(
-            mut_ptr<scalar_t>(out_k), const_ptr<scalar_t>(k), const_ptr<float>(cos_table),
-            const_ptr<float>(sin_table), int(k.size(1)), int(head_dim), int(rotary),
-            cos_stride);
+    const int tokens = int(q.size(0));
+    const int hq = int(q.size(1));
+    const int hk = int(k.size(1));
+    if (tokens == 0 || (hq + hk) == 0) return {out_q, out_k};
+
+    const bool can_vec4 = (rotary == head_dim) && (head_dim % 8 == 0) &&
+        (reinterpret_cast<uintptr_t>(q.const_data_ptr()) % 8 == 0) &&
+        (reinterpret_cast<uintptr_t>(k.const_data_ptr()) % 8 == 0) &&
+        (reinterpret_cast<uintptr_t>(out_q.mutable_data_ptr()) % 8 == 0) &&
+        (reinterpret_cast<uintptr_t>(out_k.mutable_data_ptr()) % 8 == 0);
+
+    auto launch_with_cos = [&](auto q_type, auto cos_type) {
+        using scalar_t = decltype(q_type);
+        using cos_t = decltype(cos_type);
+        if (can_vec4) {
+            const int64_t total_work = int64_t(tokens) * (hq + hk) * (head_dim / 8);
+            const int blocks = int(std::min<int64_t>((total_work + THREADS - 1) / THREADS, 65535));
+            rope_qk_vec4_kernel<scalar_t, cos_t><<<blocks, THREADS, 0, stream>>>(
+                mut_ptr<scalar_t>(out_q), const_ptr<scalar_t>(q),
+                mut_ptr<scalar_t>(out_k), const_ptr<scalar_t>(k),
+                const_ptr<cos_t>(cos_table), const_ptr<cos_t>(sin_table),
+                tokens, hq, hk, int(head_dim), cos_stride);
+        } else {
+            const dim3 grid(hq + hk, tokens);
+            const int threads = std::min(256, std::max(32, ((pairs + 31) / 32) * 32));
+            rope_qk_kernel<scalar_t, cos_t><<<grid, threads, 0, stream>>>(
+                mut_ptr<scalar_t>(out_q), const_ptr<scalar_t>(q),
+                mut_ptr<scalar_t>(out_k), const_ptr<scalar_t>(k),
+                const_ptr<cos_t>(cos_table), const_ptr<cos_t>(sin_table),
+                tokens, hq, hk, int(head_dim), int(rotary), cos_stride);
+        }
+    };
+    auto launch = [&](auto q_type) {
+        if (cos_table.scalar_type() == at::kFloat) launch_with_cos(q_type, float{});
+        else if (cos_table.scalar_type() == at::kHalf) launch_with_cos(q_type, half{});
+        else launch_with_cos(q_type, __nv_bfloat16{});
     };
     if (q.scalar_type() == at::kHalf) launch(half{});
     else launch(__nv_bfloat16{});

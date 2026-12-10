@@ -169,7 +169,7 @@ python -m pip install -e '.[dev]' --no-build-isolation
 
 - 文件按族命名：`tests/test_<family>_...py`；CPU 可跑的用例不要加 `cuda_only`。
 - 公开 API 的冒烟用例放 `tests/test_dandan_ops_api.py`。
-- 当前基线：Windows / RTX 5080 上 **565 passed，无 skipped**，含扩展文件发现测试。
+- 当前基线：Windows / RTX 5080 上 **566 passed，无 skipped**，含扩展文件发现测试。
 - 正常运行 `python -m pytest -q`。本机沙箱临时目录受限时使用：
 
 ```powershell
@@ -243,6 +243,6 @@ prefill 反量化+GEMM）、`grouped_gemm_w4a16`（slot 间接寻址，CPU offlo
 1. `kv_write_paged` / `kv_write_slots` / `kv_write_batch` + `paged_attention` 原始 metadata 重载；
 2. `attention_prefill_paged`（packed query 读分页历史，int64 metadata）；
 3. temperature/top-k/top-p 采样（需要 device RNG 才能进图）；
-4. W4A16 大 M prefill 的 Marlin 式融合 mma（当前小 M≤256 用融合 dequant+mma、大 M 用反量化+BF16 GEMM）与 grouped 的 mma 路径；
+4. W4A16 dense 大 M 的 Marlin 式融合 mma 与 decode M=2 双行复用反量化；grouped W4A16 已实现 prefill MMA（avg M≥16 分流，BM=32 tile 调优后实测 gate_up ~15×/down ~21× 加速 vs GEMV）+ decode GEMV 预计算 row_slot 去二分查找；
 5. GDN chunk_prefill 的全融合 CUDA kernel（当前 matmul 走 cuBLAS）；
 6. 引擎线对接：`_ALIASES` 扩契约、GPTQ loader、ExpertCacheManager、`CONTRACT_VERSION` 对齐到 4。

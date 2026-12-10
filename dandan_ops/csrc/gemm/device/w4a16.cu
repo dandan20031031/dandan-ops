@@ -131,36 +131,40 @@ at::Tensor grouped_w4a16_gemv(const at::Tensor& x, const at::Tensor& packed_cach
     auto y = at::empty({T, N}, x.options());
     if (T == 0 || N == 0) return y;
     auto stream = c10::cuda::getCurrentCUDAStream(x.get_device()).stream();
+    auto row_slot = at::empty({T}, x.options().dtype(at::kInt));
+    const int rs_blocks = static_cast<int>(std::min<int64_t>((T + 255) / 256, 65535));
+    dandan_w4a16::w4a16_row_slot_kernel<<<rs_blocks, 256, 0, stream>>>(
+        offsets.const_data_ptr<int32_t>(), slot_map.const_data_ptr<int32_t>(),
+        row_slot.mutable_data_ptr<int32_t>(), static_cast<int>(T), static_cast<int>(E), static_cast<int>(S));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
     const int64_t total = T * N;
     const int blocks = static_cast<int>(std::min<int64_t>((total + W4A16_WARPS - 1) / W4A16_WARPS, 65535));
     const int g = static_cast<int>(groups), gs = static_cast<int>(group_size);
     if (x.scalar_type() == at::kHalf)
         grouped_w4a16_gemv_kernel<at::Half><<<blocks, W4A16_WARPS * 32, 0, stream>>>(
             x.data_ptr<at::Half>(), packed_cache.data_ptr<int32_t>(), scales.data_ptr<float>(),
-            zeros.data_ptr<int32_t>(), offsets.data_ptr<int32_t>(), slot_map.data_ptr<int32_t>(),
-            y.data_ptr<at::Half>(), static_cast<int>(T), static_cast<int>(N), static_cast<int>(K),
-            static_cast<int>(E), g, gs, static_cast<int>(S));
+            zeros.data_ptr<int32_t>(), row_slot.data_ptr<int32_t>(),
+            y.data_ptr<at::Half>(), static_cast<int>(T), static_cast<int>(N), static_cast<int>(K), g, gs);
     else
         grouped_w4a16_gemv_kernel<at::BFloat16><<<blocks, W4A16_WARPS * 32, 0, stream>>>(
             x.data_ptr<at::BFloat16>(), packed_cache.data_ptr<int32_t>(), scales.data_ptr<float>(),
-            zeros.data_ptr<int32_t>(), offsets.data_ptr<int32_t>(), slot_map.data_ptr<int32_t>(),
-            y.data_ptr<at::BFloat16>(), static_cast<int>(T), static_cast<int>(N), static_cast<int>(K),
-            static_cast<int>(E), g, gs, static_cast<int>(S));
+            zeros.data_ptr<int32_t>(), row_slot.data_ptr<int32_t>(),
+            y.data_ptr<at::BFloat16>(), static_cast<int>(T), static_cast<int>(N), static_cast<int>(K), g, gs);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return y;
 }
 
-template <typename T, int BM>
+template <typename T, int BM, int WARPS_N = dandan_hgemm::default_warps_n<BM>, int BN = 64>
 void launch_w4a16_mma(const at::Tensor& x, const at::Tensor& packed, const at::Tensor& scales,
                       const at::Tensor& zeros, at::Tensor& y, int groups, int g, cudaStream_t stream) {
-    using Tile = dandan_hgemm::Sm80Tile<T, BM>;
+    using Tile = dandan_hgemm::Sm80Tile<T, BM, WARPS_N, BN>;
     const int m = static_cast<int>(x.size(0)), k = static_cast<int>(x.size(1)), n = static_cast<int>(packed.size(0));
-    auto kernel = dandan_hgemm::w4a16_gemm_kernel<T, BM>;
+    const int base_grid = ((m + BM - 1) / BM) * ((n + BN - 1) / BN);
     const int shared = Tile::kSmemBytes;
+    auto kernel = dandan_hgemm::w4a16_gemm_kernel<T, BM, WARPS_N, BN>;
     if (shared > 48 * 1024)
         C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shared));
-    const int grid = ((m + BM - 1) / BM) * ((n + Tile::kBlockN - 1) / Tile::kBlockN);
-    kernel<<<grid, Tile::kThreads, shared, stream>>>(
+    kernel<<<base_grid, Tile::kThreads, shared, stream>>>(
         static_cast<const T*>(x.const_data_ptr()), packed.const_data_ptr<int32_t>(),
         scales.const_data_ptr<float>(), zeros.const_data_ptr<int32_t>(),
         static_cast<T*>(y.mutable_data_ptr()), m, n, k, groups, g);
@@ -181,28 +185,96 @@ at::Tensor w4a16_gemm_mma(const at::Tensor& x, const at::Tensor& packed, const a
     auto stream = c10::cuda::getCurrentCUDAStream(x.get_device()).stream();
     const int groups = static_cast<int>((K + group_size - 1) / group_size);
     const int g = static_cast<int>(group_size);
+    // Small M uses BN=32 (2x N-tiles, half smem, higher occupancy) while keeping
+    // exact K-reduction order identical to hgemm.
     if (x.scalar_type() == at::kHalf) {
-        if (M <= 16) launch_w4a16_mma<half, 16>(x, packed, scales, zeros, y, groups, g, stream);
-        else if (M <= 32) launch_w4a16_mma<half, 32>(x, packed, scales, zeros, y, groups, g, stream);
-        else launch_w4a16_mma<half, 128>(x, packed, scales, zeros, y, groups, g, stream);
+        if (M <= 16) launch_w4a16_mma<half, 16, 2, 32>(x, packed, scales, zeros, y, groups, g, stream);
+        else if (M <= 64) launch_w4a16_mma<half, 32, 2, 32>(x, packed, scales, zeros, y, groups, g, stream);
+        else launch_w4a16_mma<half, 128, 1, 64>(x, packed, scales, zeros, y, groups, g, stream);
     } else {
-        if (M <= 16) launch_w4a16_mma<__nv_bfloat16, 16>(x, packed, scales, zeros, y, groups, g, stream);
-        else if (M <= 32) launch_w4a16_mma<__nv_bfloat16, 32>(x, packed, scales, zeros, y, groups, g, stream);
-        else launch_w4a16_mma<__nv_bfloat16, 128>(x, packed, scales, zeros, y, groups, g, stream);
+        if (M <= 16) launch_w4a16_mma<__nv_bfloat16, 16, 2, 32>(x, packed, scales, zeros, y, groups, g, stream);
+        else if (M <= 64) launch_w4a16_mma<__nv_bfloat16, 32, 2, 32>(x, packed, scales, zeros, y, groups, g, stream);
+        else launch_w4a16_mma<__nv_bfloat16, 128, 1, 64>(x, packed, scales, zeros, y, groups, g, stream);
     }
     return y;
 }
 }  // namespace
+
+template <typename T>
+void launch_grouped_w4a16_mma(const at::Tensor& x, const at::Tensor& packed_cache, const at::Tensor& scales,
+                              const at::Tensor& zeros, const at::Tensor& offsets, const at::Tensor& slot_map,
+                              const at::Tensor& tile_offsets, at::Tensor& y, int M, int N, int K, int E,
+                              int groups, int g, int S, cudaStream_t stream) {
+    constexpr int BM = 32;
+    using Tile = dandan_hgemm::Sm80Tile<T, BM>;
+    const int tiles_n = (N + Tile::kBlockN - 1) / Tile::kBlockN;
+    dandan_hgemm::w4a16_prepare_tiles<BM><<<1, 32, 0, stream>>>(
+        offsets.const_data_ptr<int32_t>(), tile_offsets.mutable_data_ptr<int32_t>(), E);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    const int grid = ((M + BM - 1) / BM + E) * tiles_n;
+    auto kernel = dandan_hgemm::grouped_w4a16_mma_kernel<T, BM>;
+    const int shared = Tile::kSmemBytes;
+    if (shared > 48 * 1024)
+        C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shared));
+    kernel<<<grid, Tile::kThreads, shared, stream>>>(
+        static_cast<const T*>(x.const_data_ptr()), packed_cache.const_data_ptr<int32_t>(),
+        scales.const_data_ptr<float>(), zeros.const_data_ptr<int32_t>(),
+        offsets.const_data_ptr<int32_t>(), slot_map.const_data_ptr<int32_t>(),
+        tile_offsets.const_data_ptr<int32_t>(), static_cast<T*>(y.mutable_data_ptr()),
+        N, K, E, groups, g, S);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+at::Tensor grouped_w4a16_mma(const at::Tensor& x, const at::Tensor& packed_cache, const at::Tensor& scales,
+                             const at::Tensor& zeros, const at::Tensor& offsets, const at::Tensor& slot_map,
+                             int64_t group_size) {
+    TORCH_CHECK(x.is_cuda() && x.is_contiguous() && x.dim() == 2, "x must be [T,K] CUDA");
+    TORCH_CHECK(x.scalar_type() == at::kHalf || x.scalar_type() == at::kBFloat16, "x must be FP16/BF16");
+    TORCH_CHECK(packed_cache.is_cuda() && packed_cache.is_contiguous() && packed_cache.dim() == 3
+                && packed_cache.scalar_type() == at::kInt, "packed_cache must be [S,N,K/8] int32");
+    TORCH_CHECK(scales.is_cuda() && scales.is_contiguous() && scales.dim() == 3 && scales.scalar_type() == at::kFloat,
+                "scales must be [S,N,K/g] FP32");
+    TORCH_CHECK(zeros.is_cuda() && zeros.is_contiguous() && zeros.dim() == 3 && zeros.scalar_type() == at::kInt,
+                "zeros must be [S,N,K/g] int32");
+    TORCH_CHECK(offsets.is_cuda() && offsets.is_contiguous() && offsets.dim() == 1 && offsets.scalar_type() == at::kInt,
+                "offsets must be [E+1] int32");
+    TORCH_CHECK(slot_map.is_cuda() && slot_map.is_contiguous() && slot_map.dim() == 1 && slot_map.scalar_type() == at::kInt,
+                "slot_map must be [E] int32");
+    TORCH_CHECK(group_size > 0 && group_size % 8 == 0 && x.size(1) % 8 == 0, "invalid group_size/K");
+    const int64_t T = x.size(0), K = x.size(1), S = packed_cache.size(0), N = packed_cache.size(1);
+    const int64_t E = offsets.numel() - 1;
+    TORCH_CHECK(E >= 1 && slot_map.numel() == E, "expert count mismatch");
+    const int64_t groups = (K + group_size - 1) / group_size;
+    TORCH_CHECK(packed_cache.size(2) == (K + 7) / 8, "packed_cache K/8 mismatch");
+    TORCH_CHECK(scales.sizes() == at::IntArrayRef({S, N, groups}) && zeros.sizes() == at::IntArrayRef({S, N, groups}),
+                "scales/zeros shape mismatch");
+    TORCH_CHECK(T * N <= INT_MAX, "grouped W4A16 MMA index range exceeded");
+    const c10::cuda::CUDAGuard guard(x.device());
+    auto y = at::empty({T, N}, x.options());
+    if (T == 0 || N == 0) return y;
+    auto stream = c10::cuda::getCurrentCUDAStream(x.get_device()).stream();
+    auto tile_offsets = at::empty({E + 1}, x.options().dtype(at::kInt));
+    const int g = static_cast<int>(group_size), gr = static_cast<int>(groups);
+    if (x.scalar_type() == at::kHalf)
+        launch_grouped_w4a16_mma<half>(x, packed_cache, scales, zeros, offsets, slot_map, tile_offsets, y,
+                                       (int)T, (int)N, (int)K, (int)E, gr, g, (int)S, stream);
+    else
+        launch_grouped_w4a16_mma<__nv_bfloat16>(x, packed_cache, scales, zeros, offsets, slot_map, tile_offsets, y,
+                                                (int)T, (int)N, (int)K, (int)E, gr, g, (int)S, stream);
+    return y;
+}
 
 TORCH_LIBRARY_FRAGMENT(dandan_ops, m) {
     m.def("w4a16_gemv(Tensor x, Tensor packed, Tensor scales, Tensor zeros, int group_size) -> Tensor");
     m.def("w4a16_dequant(Tensor packed, Tensor scales, Tensor zeros, int original_k, int group_size) -> Tensor");
     m.def("grouped_w4a16_gemv(Tensor x, Tensor packed_cache, Tensor scales, Tensor zeros, Tensor offsets, Tensor slot_map, int group_size) -> Tensor");
     m.def("w4a16_gemm_mma(Tensor x, Tensor packed, Tensor scales, Tensor zeros, int group_size) -> Tensor");
+    m.def("grouped_w4a16_mma(Tensor x, Tensor packed_cache, Tensor scales, Tensor zeros, Tensor offsets, Tensor slot_map, int group_size) -> Tensor");
 }
 TORCH_LIBRARY_IMPL(dandan_ops, CUDA, m) {
     m.impl("w4a16_gemv", &w4a16_gemv);
     m.impl("w4a16_dequant", &w4a16_dequant);
     m.impl("grouped_w4a16_gemv", &grouped_w4a16_gemv);
     m.impl("w4a16_gemm_mma", &w4a16_gemm_mma);
+    m.impl("grouped_w4a16_mma", &grouped_w4a16_mma);
 }

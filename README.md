@@ -158,7 +158,7 @@ activated = ops.silu_and_mul(normalized, summed)
 
 ## 性能与验证
 
-以下为 2026-11-29 在 Windows / RTX 5080（SM120）、PyTorch 2.9.1+cu128 上的实测，CUDA 算子源码为提交 d4a0d17。
+以下为 2026-12-10 在 Windows / RTX 5080（SM120）、PyTorch 2.9.1+cu128 上的实测（含 Nsight Compute 剖析后的两轮内核优化）。
 测量期间 GPU 还有其他负载，延迟会随系统负载波动。
 表格覆盖公开计算算子的代表形状，也列出 INT4 权重转换的耗时。能力查询、独立校验接口、plan 构建和
 状态初始化在计时范围之外。
@@ -174,61 +174,61 @@ Graph 表记录 CUDA event 测得的单次调用时间，重复使用相同输�
 
 | 算子 | 输入与执行路径 | 耗时（μs） | 对照 | 对照（μs） | 加速比 |
 |---|---|---:|---|---:|---:|
-| `gemm` | M/N/K=128/2048/2048, BF16, cp.async | 43.28 | F.linear | 22.27 | 0.51× |
-| `gemm` | M/N/K=128/2048/2048, BF16, TMA | 29.08 | F.linear | 22.32 | 0.77× |
-| `w4a16_gemm` | M/N/K=1/1024/2048, BF16, g=128, GEMV | 3.47 | BF16 Linear（预反量化） | 5.25 | 1.52× |
-| `w4a16_gemm` | M/N/K=2/1024/2048, BF16, g=128, GEMV | 4.75 | BF16 Linear（预反量化） | 8.98 | 1.89× |
-| `w4a16_gemm` | M/N/K=64/1024/2048, BF16, g=128, 融合 MMA | 111.98 | BF16 Linear（预反量化） | 10.14 | 0.09× |
-| `w4a16_gemm` | M/N/K=512/1024/2048, BF16, g=128, 反量化 + GEMM | 104.92 | BF16 Linear（预反量化） | 32.28 | 0.31× |
-| `QuantizedLinear` | M/N/K=1/1024/2048, BF16, g=128, 无 bias | 3.46 | BF16 Linear（预反量化） | 5.27 | 1.52× |
-| `grouped_gemm` | E=16, M/e=16, N/K=1024/1024, BF16 | 16.74 | 逐专家 F.linear | 187.43 | 11.20× |
-| `grouped_gemm_w4a16` | E=16, M/e=1, N/K=1024/1024, BF16, g=128 | 16.90 | 逐专家 BF16 Linear（预反量化） | 156.34 | 9.25× |
-| `grouped_gemm_w4a16` | E=16, M/e=32, N/K=1024/1024, BF16, g=128 | 1353.79 | 逐专家 BF16 Linear（预反量化） | 203.84 | 0.15× |
-| `moe_router_topk` | T=128, E=256, top-k=8, FP32 | 7.22 | PyTorch softmax + top-k | 13.44 | 1.86× |
-| `moe_permute` | T=64, E=16, top-k=8, K=1024, BF16 | 4.49 | PyTorch 稳定排序 | 47.03 | 10.48× |
-| `moe_combine` | T=64, E=16, top-k=8, K=1024, BF16 | 2.98 | PyTorch gather + 加权求和 | 12.35 | 4.15× |
-| `moe_ffn` | T=64, E=16, top-k=8, K=1024, BF16, H=512 | 51.64 | PyTorch 重排 + 逐专家 Linear | 570.12 | 11.04× |
+| `gemm` | M/N/K=128/2048/2048, BF16, cp.async | 42.34 | F.linear | 21.75 | 0.51× |
+| `gemm` | M/N/K=128/2048/2048, BF16, TMA | 28.35 | F.linear | 21.90 | 0.77× |
+| `w4a16_gemm` | M/N/K=1/1024/2048, BF16, g=128, GEMV | 3.27 | BF16 Linear（预反量化） | 4.96 | 1.52× |
+| `w4a16_gemm` | M/N/K=2/1024/2048, BF16, g=128, GEMV | 3.65 | BF16 Linear（预反量化） | 8.77 | 2.40× |
+| `w4a16_gemm` | M/N/K=64/1024/2048, BF16, g=128, 融合 MMA | 24.93 | BF16 Linear（预反量化） | 9.96 | 0.40× |
+| `w4a16_gemm` | M/N/K=512/1024/2048, BF16, g=128, 反量化 + GEMM | 35.58 | BF16 Linear（预反量化） | 31.51 | 0.89× |
+| `QuantizedLinear` | M/N/K=1/1024/2048, BF16, g=128, 无 bias | 3.28 | BF16 Linear（预反量化） | 4.96 | 1.51× |
+| `grouped_gemm` | E=16, M/e=16, N/K=1024/1024, BF16 | 16.26 | 逐专家 F.linear | 85.24 | 5.24× |
+| `grouped_gemm_w4a16` | E=16, M/e=1, N/K=1024/1024, BF16, g=128 | 11.67 | 逐专家 BF16 Linear（预反量化） | 75.99 | 6.51× |
+| `grouped_gemm_w4a16` | E=16, M/e=32, N/K=1024/1024, BF16, g=128 | 30.82 | 逐专家 BF16 Linear（预反量化） | 88.62 | 2.88× |
+| `moe_router_topk` | T=128, E=256, top-k=8, FP32 | 7.43 | PyTorch softmax + top-k | 13.46 | 1.81× |
+| `moe_permute` | T=64, E=16, top-k=8, K=1024, BF16 | 4.68 | PyTorch 稳定排序 | 45.01 | 9.61× |
+| `moe_combine` | T=64, E=16, top-k=8, K=1024, BF16 | 2.15 | PyTorch gather + 加权求和 | 12.12 | 5.64× |
+| `moe_ffn` | T=64, E=16, top-k=8, K=1024, BF16, H=512 | 48.25 | PyTorch 重排 + 逐专家 Linear | 209.37 | 4.34× |
 
 ### Attention、DSA 与 sparse MLA
 
 | 算子 | 输入与执行路径 | 耗时（μs） | 对照 | 对照（μs） | 加速比 |
 |---|---|---:|---|---:|---:|
-| `flash_attention` | B=1, Hq/Hkv=16/4, D=128, Q/K=128/128, BF16 | 9.07 | cuDNN SDPA | 5.53 | 0.61× |
-| `flash_attention` | B=1, Hq/Hkv=16/4, D=128, Q/K=1/1024, BF16 | 25.33 | cuDNN SDPA | 5.21 | 0.21× |
-| `flash_attention_varlen` | Hq/Hkv=16/4, D=256, Q=(1,17,129), K=(17,65,257), BF16 | 28.95 | 逐序列 math SDPA | 191.46 | 6.61× |
-| `paged_attention` | B=3, Hq/Hkv=16/4, D=256, K=(512,4096,8192), page=16, BF16 | 73.20 | 分页 gather + 逐序列 math SDPA | 2272.05 | 31.04× |
-| `dsa_indexer` | B=1, Q/K=1/4096, H=64, D=128, top-k=2048, BF16，BMM + CUDA 评分归约 + top-k | 41.20 | — | — | — |
-| `sparse_mla_prefill` | B=1, Q/K=16/4096, H=128, D=576, top-k=2048, BF16 | 425.52 | Gather + BF16 BMM | 536.31 | 1.26× |
-| `sparse_mla_decode` | B=1, Q/K=1/4096, H=128, D=576, top-k=2048, page=16, BF16 | 23.67 | Gather + BF16 BMM | 39.30 | 1.66× |
+| `flash_attention` | B=1, Hq/Hkv=16/4, D=128, Q/K=128/128, BF16 | 8.75 | cuDNN SDPA | 5.43 | 0.62× |
+| `flash_attention` | B=1, Hq/Hkv=16/4, D=128, Q/K=1/1024, BF16 | 24.74 | cuDNN SDPA | 4.97 | 0.20× |
+| `flash_attention_varlen` | Hq/Hkv=16/4, D=256, Q=(1,17,129), K=(17,65,257), BF16 | 28.23 | 逐序列 math SDPA | 188.08 | 6.66× |
+| `paged_attention` | B=3, Hq/Hkv=16/4, D=256, K=(512,4096,8192), page=16, BF16 | 67.73 | 分页 gather + 逐序列 math SDPA | 1949.90 | 28.79× |
+| `dsa_indexer` | B=1, Q/K=1/4096, H=64, D=128, top-k=2048, BF16，BMM + CUDA 评分归约 + top-k | 41.32 | — | — | — |
+| `sparse_mla_prefill` | B=1, Q/K=16/4096, H=128, D=576, top-k=2048, BF16 | 374.98 | Gather + BF16 BMM | 417.00 | 1.11× |
+| `sparse_mla_decode` | B=1, Q/K=1/4096, H=128, D=576, top-k=2048, page=16, BF16 | 23.64 | Gather + BF16 BMM | 38.54 | 1.63× |
 
 ### Norm、融合、数据与采样
 
 | 算子 | 输入与执行路径 | 耗时（μs） | 对照 | 对照（μs） | 加速比 |
 |---|---|---:|---|---:|---:|
-| `softmax` | `[32,4096]` FP32 | 3.99 | torch.softmax | 2.73 | 0.69× |
-| `rms_norm` | `[32,4096]` BF16 | 4.11 | PyTorch 参考 | 15.09 | 3.67× |
-| `layer_norm` | `[32,4096]` FP32 | 7.00 | F.layer_norm | 5.63 | 0.80× |
-| `batch_norm_infer` | `[32,4096]` FP32 | 3.81 | PyTorch 逐元素乘加 | 2.91 | 0.76× |
-| `residual_rms_norm` | `[32,4096]` BF16 | 6.81 | PyTorch 参考 | 15.97 | 2.34× |
-| `silu_and_mul` | `[32,4096]` BF16 | 1.65 | PyTorch 参考 | 2.56 | 1.55× |
-| `rms_norm_zero_centered` | `[32,4096]` BF16 | 2.44 | PyTorch 参考 | 17.00 | 6.96× |
-| `residual_rms_norm_zero_centered` | `[32,4096]` BF16 | 4.82 | PyTorch 参考 | 17.82 | 3.70× |
-| `rms_norm_gated` | `[32,4096]` BF16 | 4.87 | PyTorch 参考 | 22.02 | 4.52× |
-| `sigmoid_mul` | `[32,4096]` BF16 | 1.77 | PyTorch 参考 | 2.65 | 1.49× |
-| `residual_add` | `[32,4096]` BF16 | 1.50 | torch.add | 1.39 | 0.93× |
-| `embedding` | `[32768,2048]`, 32 IDs, BF16 | 2.31 | F.embedding | 2.31 | 1.00× |
-| `rope` | T=32, Hq/Hkv=16/8, D=128, BF16 | 5.58 | PyTorch 参考 | 17.39 | 3.12× |
-| `sample` | `[8,151936]` FP32, greedy | 106.27 | torch.argmax | 31.10 | 0.29× |
-| `sample` | `[8,151936]` FP32, temperature=0.8, top-k=50，PyTorch | 273.73 | — | — | — |
+| `softmax` | `[32,4096]` FP32 | 2.31 | torch.softmax | 2.67 | 1.16× |
+| `rms_norm` | `[32,4096]` BF16 | 2.00 | PyTorch 参考 | 14.74 | 7.37× |
+| `layer_norm` | `[32,4096]` FP32 | 2.81 | F.layer_norm | 5.47 | 1.95× |
+| `batch_norm_infer` | `[32,4096]` FP32 | 3.61 | PyTorch 逐元素乘加 | 2.78 | 0.77× |
+| `residual_rms_norm` | `[32,4096]` BF16 | 2.24 | PyTorch 参考 | 15.62 | 6.97× |
+| `silu_and_mul` | `[32,4096]` BF16 | 1.48 | PyTorch 参考 | 2.52 | 1.70× |
+| `rms_norm_zero_centered` | `[32,4096]` BF16 | 1.92 | PyTorch 参考 | 16.52 | 8.61× |
+| `residual_rms_norm_zero_centered` | `[32,4096]` BF16 | 2.30 | PyTorch 参考 | 17.56 | 7.62× |
+| `rms_norm_gated` | `[32,4096]` BF16 | 2.68 | PyTorch 参考 | 21.53 | 8.03× |
+| `sigmoid_mul` | `[32,4096]` BF16 | 1.74 | PyTorch 参考 | 2.55 | 1.47× |
+| `residual_add` | `[32,4096]` BF16 | 1.42 | torch.add | 1.38 | 0.97× |
+| `embedding` | `[32768,2048]`, 32 IDs, BF16 | 2.28 | F.embedding | 2.27 | 0.99× |
+| `rope` | T=32, Hq/Hkv=16/8, D=128, BF16 | 1.49 | PyTorch 参考 | 17.00 | 11.41× |
+| `sample` | `[8,151936]` FP32, greedy | 4.62 | torch.argmax | 12.97 | 2.81× |
+| `sample` | `[8,151936]` FP32, temperature=0.8, top-k=50，PyTorch | 207.21 | — | — | — |
 
 ### Gated DeltaNet
 
 | 算子 | 输入与执行路径 | 耗时（μs） | 对照 | 对照（μs） | 加速比 |
 |---|---|---:|---|---:|---:|
-| `gdn_conv_update` | B=4, C=8192, kernel=4, BF16 | 1.99 | PyTorch 单步卷积 | 8.31 | 4.17× |
-| `gdn_causal_conv` | T=(96,160), C=8192, kernel=4, BF16 | 19.85 | 逐序列 F.conv1d | 107.01 | 5.39× |
-| `gdn_recurrent` | B=4, Hk/Hv=16/32, D=128, BF16 + FP32 状态 | 20.97 | PyTorch recurrent | 78.33 | 3.73× |
-| `gdn_chunk_prefill` | B=1, T=128, Hk/Hv=16/32, D=128, chunk=64, BF16 + FP32 状态，PyTorch / cuBLAS | 343.36 | — | — | — |
+| `gdn_conv_update` | B=4, C=8192, kernel=4, BF16 | 1.94 | PyTorch 单步卷积 | 8.19 | 4.22× |
+| `gdn_causal_conv` | T=(96,160), C=8192, kernel=4, BF16 | 19.52 | 逐序列 F.conv1d | 105.87 | 5.42× |
+| `gdn_recurrent` | B=4, Hk/Hv=16/32, D=128, BF16 + FP32 状态 | 22.35 | PyTorch recurrent | 75.08 | 3.36× |
+| `gdn_chunk_prefill` | B=1, T=128, Hk/Hv=16/32, D=128, chunk=64, BF16 + FP32 状态，PyTorch / cuBLAS | 282.14 | — | — | — |
 
 ### Eager 同步耗时
 
@@ -236,11 +236,11 @@ Graph 表记录 CUDA event 测得的单次调用时间，重复使用相同输�
 
 | 算子 | 输入与执行路径 | 耗时（μs） |
 |---|---|---:|
-| `pack_int4` | `[1024,2048]` uint8 | 429.90 |
-| `unpack_int4` | `[1024,256]` int32 | 213.60 |
-| `dequantize_int4` | N/K=1024/2048, g=128, 输出 FP32 | 3441.10 |
-| `from_gptq` | N/K=1024/2048, g=128, FP16 scales | 1140.00 |
-| `gdn_chunk_prefill` | T=(64,64), Hk/Hv=16/32, D=128, chunk=64, BF16 + FP32 状态，packed，PyTorch / cuBLAS | 3005.00 |
+| `pack_int4` | `[1024,2048]` uint8 | 273.50 |
+| `unpack_int4` | `[1024,256]` int32 | 184.00 |
+| `dequantize_int4` | N/K=1024/2048, g=128, 输出 FP32 | 859.20 |
+| `from_gptq` | N/K=1024/2048, g=128, FP16 scales | 233.70 |
+| `gdn_chunk_prefill` | T=(64,64), Hk/Hv=16/32, D=128, chunk=64, BF16 + FP32 状态，packed，PyTorch / cuBLAS | 1938.90 |
 
 ### 复现与回归
 

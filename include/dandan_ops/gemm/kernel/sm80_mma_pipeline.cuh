@@ -195,28 +195,30 @@ __device__ __forceinline__ void load_tile_w4a16(
         const int row = index / BK, col = index % BK;
         const int gn = off_n + row, gk = k0 + col;
         const uint32_t addr = dst + swizzle(row, col / 8);
-        T* ptr = reinterpret_cast<T*>(__cvta_shared_to_generic(addr));
+        uint4* ptr = reinterpret_cast<uint4*>(__cvta_shared_to_generic(addr));
+        alignas(16) T vals[8];
         if (gn < N && gk < K) {
             const int32_t word = packed[int64_t(gn) * k_words + (gk >> 3)];
-            const int grp = gk / group_size;
+            const int grp = (group_size == 128) ? (gk >> 7) : (gk / group_size);
             const float s = scales[int64_t(gn) * groups + grp];
             const float z = static_cast<float>(zeros[int64_t(gn) * groups + grp]);
             #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 const int k = gk + j;
-                ptr[j] = k < K ? from_float<T>((static_cast<float>((word >> (4 * j)) & 0xF) - z) * s)
-                               : from_float<T>(0.0f);
+                const float q = static_cast<float>((word >> (4 * j)) & 0xF);
+                vals[j] = k < K ? from_float<T>((q - z) * s) : from_float<T>(0.0f);
             }
         } else {
             #pragma unroll
-            for (int j = 0; j < 8; ++j) ptr[j] = from_float<T>(0.0f);
+            for (int j = 0; j < 8; ++j) vals[j] = from_float<T>(0.0f);
         }
+        *ptr = *reinterpret_cast<const uint4*>(vals);
     }
 }
 
-template<typename T, int BM, int WARPS_N = default_warps_n<BM>>
+template<typename T, int BM, int WARPS_N = default_warps_n<BM>, int BK = 64, int BN = 64>
 struct W4A16Pipeline {
-    using Tile = Sm80Tile<T, BM, WARPS_N>;
+    using Tile = Sm80Tile<T, BM, WARPS_N, BN, BK, 2>;
     static constexpr int kBlockN = Tile::kBlockN;
     static constexpr int kBlockK = Tile::kBlockK;
     static constexpr int kStages = Tile::kStages;
@@ -227,7 +229,7 @@ struct W4A16Pipeline {
     const int32_t* packed;
     const float* scales;
     const int32_t* zeros;
-    int m, n, k, groups, group_size, off_m, off_n;
+    int m, n, k, groups, group_size, off_m, off_n, k_start;
     uint32_t base;
 
     __device__ __forceinline__ uint32_t stage_offset(int stage) const {
@@ -235,10 +237,11 @@ struct W4A16Pipeline {
     }
     __device__ __forceinline__ void load(int stage) const {
         const uint32_t offset = base + stage_offset(stage);
-        load_tile<T, BM, threads>(offset, a, m, k, off_m, stage * kBlockK, threadIdx.x);
+        const int gk = k_start + stage * kBlockK;
+        load_tile<T, BM, threads>(offset, a, m, k, off_m, gk, threadIdx.x);
         load_tile_w4a16<T, kBlockN, kBlockK, threads>(
             offset + BM * kBlockK * int(sizeof(T)), packed, scales, zeros,
-            n, k, groups, group_size, off_n, stage * kBlockK, threadIdx.x);
+            n, k, groups, group_size, off_n, gk, threadIdx.x);
         cp_async_commit();
     }
     __device__ __forceinline__ void begin(int) const { load(0); }
@@ -251,11 +254,10 @@ struct W4A16Pipeline {
     __device__ __forceinline__ void finish(int) const { __syncthreads(); }
 };
 
-template<typename T, int BM, int WARPS_N = default_warps_n<BM>>
-__global__ __launch_bounds__(Sm80Tile<T, BM, WARPS_N>::kThreads)
+template<typename T, int BM, int WARPS_N = default_warps_n<BM>, int BN = 64>
+__global__ __launch_bounds__(Sm80Tile<T, BM, WARPS_N, BN>::kThreads)
 void w4a16_gemm_kernel(const T* a, const int32_t* packed, const float* scales, const int32_t* zeros,
                        T* c, int m, int n, int k, int groups, int group_size) {
-    constexpr int BN = Sm80Tile<T, BM, WARPS_N>::kBlockN;
     extern __shared__ __align__(16) unsigned char smem[];
     const int tiles_n = (n + BN - 1) / BN;
     const int off_m = (blockIdx.x / tiles_n) * BM;
@@ -263,7 +265,57 @@ void w4a16_gemm_kernel(const T* a, const int32_t* packed, const float* scales, c
     const uint32_t base = dandan_ops::arch::shared_address(smem);
     compute_tile_pipeline<T, BM, WARPS_N>(
         c, m, n, k, off_m, off_n, base,
-        W4A16Pipeline<T, BM, WARPS_N>{a, packed, scales, zeros, m, n, k, groups, group_size, off_m, off_n, base});
+        W4A16Pipeline<T, BM, WARPS_N, 64, BN>{a, packed, scales, zeros, m, n, k, groups, group_size, off_m, off_n, 0, base});
+}
+
+// Cumulative per-expert M-tile counts for the grouped W4A16 MMA grid.
+template<int BM>
+__global__ void w4a16_prepare_tiles(const int32_t* offsets, int32_t* tile_offsets, int experts) {
+    if (threadIdx.x == 0) {
+        int acc = 0;
+        tile_offsets[0] = 0;
+        for (int e = 0; e < experts; ++e) {
+            const int m = offsets[e + 1] - offsets[e];
+            acc += (m + BM - 1) / BM;
+            tile_offsets[e + 1] = acc;
+        }
+    }
+}
+
+// Grouped W4A16 MMA: each M-tile belongs to one expert; the expert's weights are
+// read from packed_cache[slot_map[expert]] (device-side slot indirection for CPU
+// offload). Reuses the fused dequant-to-smem + mma pipeline per tile.
+template<typename T, int BM, int WARPS_N = default_warps_n<BM>, int BK = 64>
+__global__ __launch_bounds__(Sm80Tile<T, BM, WARPS_N, 64, BK, 2>::kThreads)
+void grouped_w4a16_mma_kernel(const T* x, const int32_t* packed_cache, const float* scales,
+                              const int32_t* zeros, const int32_t* offsets, const int32_t* slot_map,
+                              const int32_t* tile_offsets, T* y, int N, int K, int experts,
+                              int groups, int group_size, int slots) {
+    constexpr int BN = Sm80Tile<T, BM, WARPS_N, 64, BK, 2>::kBlockN;
+    extern __shared__ __align__(16) unsigned char smem[];
+    const int tiles_n = (N + BN - 1) / BN;
+    const int row_tile = blockIdx.x / tiles_n;
+    const int n_tile = blockIdx.x % tiles_n;
+    if (row_tile >= tile_offsets[experts]) return;
+    int lo = 0, hi = experts;
+    while (lo + 1 < hi) {
+        const int mid = lo + (hi - lo) / 2;
+        if (tile_offsets[mid] <= row_tile) lo = mid; else hi = mid;
+    }
+    const int e = lo;
+    const int off_m = offsets[e] + (row_tile - tile_offsets[e]) * BM;
+    const int rows_rem = offsets[e + 1] - off_m;
+    const int slot = slot_map[e];
+    const int k_words = K >> 3;
+    const uint32_t base = dandan_ops::arch::shared_address(smem);
+    W4A16Pipeline<T, BM, WARPS_N, BK> pipe{
+        x + int64_t(off_m) * K,
+        packed_cache + int64_t(slot) * N * k_words,
+        scales + int64_t(slot) * N * groups,
+        zeros + int64_t(slot) * N * groups,
+        rows_rem, N, K, groups, group_size, 0, n_tile * BN, 0, base};
+    compute_tile_pipeline<T, BM, WARPS_N>(
+        y + int64_t(off_m) * N, rows_rem, N, K, 0, n_tile * BN, base, pipe);
 }
 
 } // namespace dandan_hgemm

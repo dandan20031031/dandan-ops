@@ -35,6 +35,13 @@ __global__ void decode(const T* q, const T* k, const T* v, T* out, float* scratc
     const int begin = INDEXED ? split * CHUNK : max(split * CHUNK, lower);
     const int end = INDEXED ? (splits == 1 ? topk : min((split + 1) * CHUNK, topk))
                             : min((split + 1) * CHUNK, visible);
+    // Split counts follow the plan's max_context so graphs replay, but a row may
+    // be shorter than the longest one. Splits entirely past `visible` are empty
+    // and their scratch slots are not read by merge_decode_ranged (same window
+    // arithmetic), so skip them before touching memory.
+    if constexpr (PAGED) {
+        if (splits > 1 && split > 0 && begin >= end && window <= 0) return;
+    }
     float qf[QR], acc[R] = {}, m = -INFINITY, l = 0.0f;
     #pragma unroll
     for (int i = 0; i < QR; ++i) qf[i] = as_float(q[size_t(row) * QK + lane + 32 * i]);
@@ -105,6 +112,55 @@ __global__ void merge_decode(const float* scratch, T* out, int splits) {
             denominator += scratch[off + D + 1] * correction;
         }
         out[size_t(blockIdx.x) * D + d] = from_float<T>(denominator > 0 ? numerator / denominator : 0.0f);
+    }
+}
+
+// Paged rows share the plan's split count (fixed at graph capture), so a short
+// row only fills ceil(visible/CHUNK) splits. Merge only those: every skipped
+// split is empty, keeps the same ascending order for max/sum and the same
+// correction, so results are bitwise identical to merge_decode.
+// Launched with 128 threads; the shared reduction assumes that block size.
+template<typename T, int D>
+__global__ void merge_decode_ranged(const float* scratch, T* out, int splits,
+    const int* lengths, int Hq, int K, int width, int block_size) {
+    constexpr int CHUNK = 256;
+    const int row = blockIdx.x;
+    int visible = lengths[row / Hq];
+    if (visible < 0 || visible > K || visible > int64_t(width) * block_size) visible = 0;
+    const int used = min(splits, max(1, (visible + CHUNK - 1) / CHUNK));
+    const size_t base = size_t(row) * splits * (D + 2);
+    extern __shared__ float s_corr[];
+    __shared__ float s_reduce[128], s_max, s_den;
+    float local = -INFINITY;
+    for (int s = threadIdx.x; s < used; s += blockDim.x)
+        local = fmaxf(local, scratch[base + s * (D + 2) + D]);
+    s_reduce[threadIdx.x] = local;
+    __syncthreads();
+    for (int offset = blockDim.x / 2; offset > 0; offset /= 2) {
+        if (threadIdx.x < offset)
+            s_reduce[threadIdx.x] = fmaxf(s_reduce[threadIdx.x], s_reduce[threadIdx.x + offset]);
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) s_max = s_reduce[0];
+    __syncthreads();
+    const float m = s_max;
+    for (int s = threadIdx.x; s < used; s += blockDim.x) {
+        const float sum = scratch[base + s * (D + 2) + D + 1];
+        s_corr[s] = sum > 0 ? expf(scratch[base + s * (D + 2) + D] - m) : 0.0f;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float denominator = 0.0f;
+        for (int s = 0; s < used; ++s)
+            denominator += scratch[base + s * (D + 2) + D + 1] * s_corr[s];
+        s_den = denominator;
+    }
+    __syncthreads();
+    const float denominator = s_den;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        float numerator = 0.0f;
+        for (int s = 0; s < used; ++s) numerator += scratch[base + s * (D + 2) + d] * s_corr[s];
+        out[size_t(row) * D + d] = from_float<T>(denominator > 0 ? numerator / denominator : 0.0f);
     }
 }
 } // namespace dandan_flash

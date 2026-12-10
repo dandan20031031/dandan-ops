@@ -301,6 +301,12 @@ def grouped_gemm_w4a16(x, packed_cache, scales, zeros, expert_offsets, slot_map,
                 weight = dequantize_int4(packed_cache[s], scales[s], zeros[s], K, group_size)
                 out[lo:hi] = (x[lo:hi].float() @ weight.t()).to(x.dtype)
         return out
-    return torch.ops.dandan_ops.grouped_w4a16_gemv(
-        x.contiguous(), packed_cache.contiguous(), scales.contiguous(), zeros.contiguous(),
-        expert_offsets.contiguous(), slot_map.contiguous(), int(group_size))
+    xc = x.contiguous()
+    pc, sc, zc = packed_cache.contiguous(), scales.contiguous(), zeros.contiguous()
+    oc, smc = expert_offsets.contiguous(), slot_map.contiguous()
+    experts = expert_offsets.numel() - 1
+    avg_m = x.shape[0] / max(experts, 1)
+    if avg_m >= 16:
+        # Prefill: per-expert M is large enough that tensor-core MMA beats GEMV.
+        return torch.ops.dandan_ops.grouped_w4a16_mma(xc, pc, sc, zc, oc, smc, int(group_size))
+    return torch.ops.dandan_ops.grouped_w4a16_gemv(xc, pc, sc, zc, oc, smc, int(group_size))

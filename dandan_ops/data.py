@@ -175,6 +175,8 @@ def rope(q, k, cos, sin, *, rotary_dim=None, backend="auto"):
     rotary = q.shape[-1] if rotary_dim is None else int(rotary_dim)
     if info["implementation"] == "torch":
         return _rope_reference(q, k, cos, sin, rotary)
-    return torch.ops.dandan_ops.rope(_contiguous(q), _contiguous(k),
-                                     cos.float().contiguous(), sin.float().contiguous(),
-                                     rotary)
+    if cos.dtype == sin.dtype and cos.dtype in _DTYPES:
+        cos_t, sin_t = _contiguous(cos), _contiguous(sin)
+    else:
+        cos_t, sin_t = cos.float().contiguous(), sin.float().contiguous()
+    return torch.ops.dandan_ops.rope(_contiguous(q), _contiguous(k), cos_t, sin_t, rotary)

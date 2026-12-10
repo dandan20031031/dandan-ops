@@ -61,6 +61,41 @@ benchmark 在计时外用 profiler 确认自动后端、探测强制后端；可
 直接分页 kernel 与 gather 后 SDPA；后者包含 gather GPU 工作。以上旧 D128 数据保持历史含义，
 不能作为新接口或完整模型的性能结论。新测量默认写入忽略的 `build/benchmarks/`，包含源码哈希。
 
+## 2026-12-10 NCU 剖析与两轮内核优化
+
+在 RTX 5080（SM120、84 SMs、PyTorch 2.9.1+cu128）上使用 Nsight Compute (`ncu --set basic`)
+对全库 36 组代表算子进行硬件指标剖析后，完成了两轮纯内核优化（不改变公开接口、契约版本仍为 4，
+全部 566 项 `pytest` 用例通过，含 `w4a16_gemm_mma` 的零容差 `atol=0, rtol=0` 对拍）：
+
+1. **`sample` (greedy argmax)**：原实现 1 block/row（`[8, 151936]` 仅占 8/84 SM，DRAM 3.4%）。
+   改为两阶段 Split-K + 16B 向量化加载，NCU 纯核耗时从 `218.66 μs` 降至 `11.13 μs`（**19.6×**），
+   Graph 基准 `[8, 151936]` 从 `106.27 μs`（0.29×）降至 `4.62 μs`（**2.81× vs `torch.argmax`**）。
+2. **`rope`**：原实现每次调用产生 2 次 `cos/sin` FP32 转换拷贝 + Q/K 两次独立 launch（共 4 kernel）。
+   改为融合 Q+K 单 kernel（`rope_qk_vec4_kernel`）并原生支持 FP16/BF16 `cos/sin` 与 8B 向量化，
+   Graph 基准从 `5.58 μs` 降至 `1.49 μs`（**11.41× vs PyTorch**）。
+3. **Norm / Softmax 家族**：
+   - `rms_norm` / `residual_rms_norm`（`fused_lowp.cuh`）：新增 16B `Vec8` 单遍寄存器缓存路径（`D≤4096`），
+     Graph 基准分别由 `4.11/6.81 μs` 降至 `2.00/2.24 μs`。
+   - `rms_norm_zero_centered` / `rms_norm_gated`（`fused_qwen36.cuh`）：将 16B 向量化覆盖从 `D≤2048`
+     扩展到 `D≤4096` 及任意对齐大维度，并改用低精度寄存器缓存降低寄存器压力。
+   - `layer_norm` / `softmax`（FP32）：改为 `float4` 单遍寄存器缓存 + warp shuffle 归约，
+     Graph 基准分别由 `7.00/3.99 μs` 降至 `2.81/2.31 μs`，均反超 `F.layer_norm` / `torch.softmax`。
+4. **W4A16 & Grouped W4A16**：
+   - `load_tile_w4a16` 改为 16B `uint4` 写 SMEM 且 `group_size=128` 使用位移代替除法；
+   - `w4a16_gemm_mma` 对小 `M≤64` 改用 `BM=16/32, BN=32`（翻倍 CTA 数、减半 SMEM、保持 K 累加顺序与 `hgemm` 比特级一致），
+     `M=64` Graph 基准从 `111.98 μs` 降至 `24.93 μs`（**4.49×**）；
+   - `w4a16_gemv_block` 与 `grouped_w4a16_gemv_kernel` 增加 16B 激活向量化加载并外提 `scale`/`zero` 运算，
+     `grouped_gemm_w4a16`（`M/e=1`）从 `16.90 μs` 降至 `11.67 μs`（**1.45×**），`M/e=32` 降至 `30.82 μs`。
+5. **MoE Combine & GDN Recurrent**：
+   - `moe_combine` 增加 SMEM 缓存 `top_k` 路由表与 16B `Vec8` 向量化读写，从 `2.98 μs` 降至 `2.15 μs`。
+   - `gdn_recurrent` 将 64 KB 状态矩阵移出动态共享内存并按 32 列切分（`grid=(B*Hv, D/32)`），提升小 batch decode 的 SM 占用率与网格并行度。
+
+### 端到端收益（mini-engine / Qwen3.6-35B-A3B GPTQ-Int4）
+
+在 RTX 5080、2,560 专家槽、冷缓存起跑、预热后两轮无插桩实测中（对比 2026-11-28 基线，输出 token 100% 一致）：
+- **普通 Graph Decode (`decode_graph`)**：TPOT 从 `36.80 ms/tok` 降至 **`31.19 ms/tok`**（**-15.2%**，吞吐 +18.0%）；
+- **MTP + Graph Decode (`decode_mtp_graph`)**：TPOT 从 `25.24 ms/tok` 降至 **`23.17 ms/tok`**（**-8.2%**，吞吐 +8.9%）。
+
 ## 验证范围
 
 回归测试包含 CPU/reference、数值契约、未对齐/尾块、stream 和 CUDA Graph。

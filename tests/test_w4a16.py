@@ -90,6 +90,30 @@ def test_grouped_slot_indirection(gpu):
     torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)
 
 
+def test_grouped_mma_prefill(gpu):
+    # avg M >= 16 routes to tensor-core MMA; must match per-expert dequant + hgemm.
+    torch.manual_seed(11)
+    E, N, K, g, T = 8, 128, 256, 128, 256
+    x = torch.randn(T, K, device=gpu, dtype=torch.bfloat16)
+    ids = torch.randint(0, E, (T, 1), device=gpu, dtype=torch.int32)
+    packed, offsets, gi = ops.moe_permute(x, ids, E, backend="cuda")
+    slot_map = torch.randperm(E, device=gpu, dtype=torch.int32)
+    cache = [make_int4(N, K, g, gpu, seed=200 + s) for s in range(E)]
+    packed_cache = torch.stack([c[0] for c in cache])
+    scales = torch.stack([c[1] for c in cache])
+    zeros = torch.stack([c[2] for c in cache])
+    actual = ops.grouped_gemm_w4a16(packed, packed_cache, scales, zeros, offsets, slot_map, g, backend="cuda")
+    ref = torch.empty_like(actual)
+    offl, slotl = offsets.tolist(), slot_map.tolist()
+    for e in range(E):
+        lo, hi = offl[e], offl[e + 1]
+        if hi > lo:
+            s = slotl[e]
+            wbf = torch.ops.dandan_ops.w4a16_dequant(packed_cache[s], scales[s], zeros[s], K, g)
+            ref[lo:hi] = torch.ops.dandan_ops.hgemm(packed[lo:hi], wbf)
+    torch.testing.assert_close(actual, ref, atol=0, rtol=0)
+
+
 def test_quantized_linear_cuda(gpu):
     K, g, N = 256, 128, 128
     packed, scales, zeros = make_int4(N, K, g, gpu, seed=5)

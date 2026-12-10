@@ -17,19 +17,41 @@ namespace {
 using dandan_elementwise::THREADS;
 using dandan_elementwise::Vec4;
 using dandan_elementwise::norm_kernel;
+using dandan_elementwise::norm_vec8_kernel;
+using dandan_elementwise::norm_vec8_large_kernel;
 using dandan_elementwise::pointwise_kernel;
 using dandan_elementwise::pointwise_vec4_kernel;
 
 inline void check_launch_capture_safe(cudaStream_t) { C10_CUDA_KERNEL_LAUNCH_CHECK(); }
 
+inline uintptr_t addr(const at::Tensor& t) { return reinterpret_cast<uintptr_t>(t.data_ptr()); }
+
 template <typename scalar_t, bool RESIDUAL>
 void launch_norm(const at::Tensor& x, const at::Tensor& residual, const at::Tensor& weight,
                   at::Tensor& output, at::Tensor& summed, float eps, cudaStream_t stream) {
     const int rows = static_cast<int>(x.numel() / x.size(-1));
-    norm_kernel<scalar_t, RESIDUAL><<<rows, THREADS, 0, stream>>>(
-        x.data_ptr<scalar_t>(), RESIDUAL ? residual.data_ptr<scalar_t>() : nullptr,
-        weight.data_ptr<scalar_t>(), output.data_ptr<scalar_t>(),
-        RESIDUAL ? summed.data_ptr<scalar_t>() : nullptr, x.size(-1), eps);
+    const int64_t hidden = x.size(-1);
+    const scalar_t* xp = x.data_ptr<scalar_t>();
+    const scalar_t* rp = RESIDUAL ? residual.data_ptr<scalar_t>() : nullptr;
+    const scalar_t* wp = weight.data_ptr<scalar_t>();
+    scalar_t* op = output.data_ptr<scalar_t>();
+    scalar_t* sp = RESIDUAL ? summed.data_ptr<scalar_t>() : nullptr;
+    const bool aligned16 = (hidden % 8 == 0)
+        && (addr(x) % 16 == 0) && (addr(weight) % 16 == 0) && (addr(output) % 16 == 0)
+        && (!RESIDUAL || (addr(residual) % 16 == 0 && addr(summed) % 16 == 0));
+    if (aligned16 && hidden <= 2048) {
+        norm_vec8_kernel<scalar_t, RESIDUAL, 1><<<rows, THREADS, 0, stream>>>(
+            xp, rp, wp, op, sp, hidden, eps);
+    } else if (aligned16 && hidden <= 4096) {
+        norm_vec8_kernel<scalar_t, RESIDUAL, 2><<<rows, THREADS, 0, stream>>>(
+            xp, rp, wp, op, sp, hidden, eps);
+    } else if (aligned16) {
+        norm_vec8_large_kernel<scalar_t, RESIDUAL><<<rows, THREADS, 0, stream>>>(
+            xp, rp, wp, op, sp, hidden, eps);
+    } else {
+        norm_kernel<scalar_t, RESIDUAL><<<rows, THREADS, 0, stream>>>(
+            xp, rp, wp, op, sp, hidden, eps);
+    }
     check_launch_capture_safe(stream);
 }
 

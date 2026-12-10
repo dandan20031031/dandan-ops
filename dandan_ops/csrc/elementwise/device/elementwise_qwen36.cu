@@ -19,6 +19,7 @@ using dandan_qwen36::Vec8;
 using dandan_qwen36::Vec4;
 using dandan_qwen36::norm_zc_vec;
 using dandan_qwen36::norm_gated_vec;
+using dandan_qwen36::norm_gated_vec_large;
 using dandan_qwen36::norm_zc_scalar;
 using dandan_qwen36::norm_gated_scalar;
 using dandan_qwen36::sigmoid_mul_vec;
@@ -39,10 +40,13 @@ void launch_norm_zc(const at::Tensor& x, const at::Tensor& residual, const at::T
     const bool aligned = addr(x) % 16 == 0 && addr(weight) % 16 == 0 && addr(output) % 16 == 0
         && (!RESIDUAL || (addr(residual) % 16 == 0 && addr(summed) % 16 == 0));
     if (D % 8 == 0 && aligned && D <= 256) {
-        norm_zc_vec<scalar_t, RESIDUAL, 32><<<(M + 7) / 8, THREADS, 0, stream>>>(
+        norm_zc_vec<scalar_t, RESIDUAL, 32, 1><<<(M + 7) / 8, THREADS, 0, stream>>>(
             xp, rp, wp, op, sp, M, D, eps);
     } else if (D % 8 == 0 && aligned && D <= 2048) {
-        norm_zc_vec<scalar_t, RESIDUAL, 256><<<M, THREADS, 0, stream>>>(
+        norm_zc_vec<scalar_t, RESIDUAL, 256, 1><<<M, THREADS, 0, stream>>>(
+            xp, rp, wp, op, sp, M, D, eps);
+    } else if (D % 8 == 0 && aligned && D <= 4096) {
+        norm_zc_vec<scalar_t, RESIDUAL, 256, 2><<<M, THREADS, 0, stream>>>(
             xp, rp, wp, op, sp, M, D, eps);
     } else {
         norm_zc_scalar<scalar_t, RESIDUAL><<<M, THREADS, 0, stream>>>(
@@ -63,9 +67,13 @@ void launch_norm_gated(const at::Tensor& x, const at::Tensor& gate, const at::Te
     const bool aligned = addr(x) % 16 == 0 && addr(gate) % 16 == 0
         && addr(weight) % 16 == 0 && addr(output) % 16 == 0;
     if (D % 8 == 0 && aligned && D <= 256) {
-        norm_gated_vec<scalar_t, 32><<<(M + 7) / 8, THREADS, 0, stream>>>(xp, gp, wp, op, M, D, eps);
+        norm_gated_vec<scalar_t, 32, 1><<<(M + 7) / 8, THREADS, 0, stream>>>(xp, gp, wp, op, M, D, eps);
     } else if (D % 8 == 0 && aligned && D <= 2048) {
-        norm_gated_vec<scalar_t, 256><<<M, THREADS, 0, stream>>>(xp, gp, wp, op, M, D, eps);
+        norm_gated_vec<scalar_t, 256, 1><<<M, THREADS, 0, stream>>>(xp, gp, wp, op, M, D, eps);
+    } else if (D % 8 == 0 && aligned && D <= 4096) {
+        norm_gated_vec<scalar_t, 256, 2><<<M, THREADS, 0, stream>>>(xp, gp, wp, op, M, D, eps);
+    } else if (D % 8 == 0 && aligned) {
+        norm_gated_vec_large<scalar_t><<<M, THREADS, 0, stream>>>(xp, gp, wp, op, M, D, eps);
     } else {
         norm_gated_scalar<scalar_t><<<M, THREADS, 0, stream>>>(xp, gp, wp, op, x.size(-1), eps);
     }

@@ -77,8 +77,26 @@ void launch_decode(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v
         reinterpret_cast<const T*>(v.const_data_ptr()), reinterpret_cast<T*>(out.mutable_data_ptr()),
         sp, Hq, Hkv, K, visible, splits, scale, window, softcap, tables, lengths, width, block_size, num_blocks);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    if (splits > 1) dandan_flash::merge_decode<T, D><<<B * Hq, 128, 0, stream>>>(
-        sp, reinterpret_cast<T*>(out.mutable_data_ptr()), splits);
+    if (splits > 1) {
+        const int smem = (splits + 2) * int(sizeof(float));
+        if constexpr (PAGED) {
+            // Rows shorter than the plan's max_context leave their tail splits
+            // empty; merge only the splits the row filled. Falls back to the
+            // fixed-range merge when the correction cache would not fit.
+            if (lengths != nullptr && smem <= 48 * 1024) {
+                dandan_flash::merge_decode_ranged<T, D><<<B * Hq, 128, smem, stream>>>(
+                    sp, reinterpret_cast<T*>(out.mutable_data_ptr()), splits,
+                    lengths, Hq, K, width, block_size);
+            } else {
+                dandan_flash::merge_decode<T, D><<<B * Hq, 128, 0, stream>>>(
+                    sp, reinterpret_cast<T*>(out.mutable_data_ptr()), splits);
+            }
+        } else {
+            dandan_flash::merge_decode<T, D><<<B * Hq, 128, 0, stream>>>(
+                sp, reinterpret_cast<T*>(out.mutable_data_ptr()), splits);
+        }
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
 }
 
 template<typename T, int D>

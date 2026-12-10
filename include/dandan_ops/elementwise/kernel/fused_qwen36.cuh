@@ -54,9 +54,9 @@ __device__ __forceinline__ float block_sum(float value, float* scratch) {
 __device__ __forceinline__ float silu_f(float v) { return v / (1.f + expf(-v)); }
 __device__ __forceinline__ float sigmoid_f(float v) { return 1.f / (1.f + expf(-v)); }
 
-// Vectorized zero-centered RMSNorm. Requires D % 8 == 0, D <= ROW_THREADS*8 and
-// 16-byte alignment of x/weight/residual/output. Each thread owns one Vec8.
-template <typename scalar_t, bool RESIDUAL, int ROW_THREADS>
+// Vectorized zero-centered RMSNorm. Requires D % 8 == 0, D <= ROW_THREADS*8*ITEMS
+// and 16-byte alignment of x/weight/residual/output.
+template <typename scalar_t, bool RESIDUAL, int ROW_THREADS, int ITEMS = 1>
 __global__ void norm_zc_vec(const scalar_t* __restrict__ x,
                             const scalar_t* __restrict__ residual,
                             const scalar_t* __restrict__ weight,
@@ -69,41 +69,60 @@ __global__ void norm_zc_vec(const scalar_t* __restrict__ x,
     if (row >= M) return;
     const int64_t base = static_cast<int64_t>(row) * D;
     const int nv = D >> 3;
+    const Vec8<scalar_t>* __restrict__ xv = reinterpret_cast<const Vec8<scalar_t>*>(x + base);
+    const Vec8<scalar_t>* __restrict__ rv = RESIDUAL ? reinterpret_cast<const Vec8<scalar_t>*>(residual + base) : nullptr;
+    const Vec8<scalar_t>* __restrict__ wv = reinterpret_cast<const Vec8<scalar_t>*>(weight);
+    Vec8<scalar_t>* __restrict__ ov = reinterpret_cast<Vec8<scalar_t>*>(output + base);
+    Vec8<scalar_t>* __restrict__ sv = RESIDUAL ? reinterpret_cast<Vec8<scalar_t>*>(summed + base) : nullptr;
     __shared__ float scratch[WARPS];
-    float vals[8];
+    Vec8<scalar_t> cached[ITEMS];
     float sum = 0.f;
-    if (tid < nv) {
-        const Vec8<scalar_t> a = reinterpret_cast<const Vec8<scalar_t>*>(x + base)[tid];
-        Vec8<scalar_t> r;
-        if (RESIDUAL) r = reinterpret_cast<const Vec8<scalar_t>*>(residual + base)[tid];
-        Vec8<scalar_t> rs;
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            float v = static_cast<float>(a.v[j]);
-            if (RESIDUAL) {
-                scalar_t rounded = static_cast<scalar_t>(v + static_cast<float>(r.v[j]));
-                rs.v[j] = rounded;
-                v = static_cast<float>(rounded);
+    #pragma unroll
+    for (int it = 0; it < ITEMS; ++it) {
+        const int idx = tid + it * ROW_THREADS;
+        if (idx < nv) {
+            Vec8<scalar_t> a = xv[idx];
+            if constexpr (RESIDUAL) {
+                const Vec8<scalar_t> r = rv[idx];
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const scalar_t rounded = static_cast<scalar_t>(
+                        static_cast<float>(a.v[j]) + static_cast<float>(r.v[j]));
+                    a.v[j] = rounded;
+                    const float fv = static_cast<float>(rounded);
+                    sum += fv * fv;
+                }
+                sv[idx] = a;
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float fv = static_cast<float>(a.v[j]);
+                    sum += fv * fv;
+                }
             }
-            vals[j] = v;
-            sum += v * v;
+            cached[it] = a;
         }
-        if (RESIDUAL) reinterpret_cast<Vec8<scalar_t>*>(summed + base)[tid] = rs;
     }
     const float total = (ROW_THREADS == 32) ? warp_sum(sum) : block_sum(sum, scratch);
     const float scale = rsqrtf(total / static_cast<float>(D) + eps);
-    if (tid < nv) {
-        const Vec8<scalar_t> w = reinterpret_cast<const Vec8<scalar_t>*>(weight)[tid];
-        Vec8<scalar_t> o;
-        #pragma unroll
-        for (int j = 0; j < 8; ++j)
-            o.v[j] = static_cast<scalar_t>(vals[j] * scale * (1.f + static_cast<float>(w.v[j])));
-        reinterpret_cast<Vec8<scalar_t>*>(output + base)[tid] = o;
+    #pragma unroll
+    for (int it = 0; it < ITEMS; ++it) {
+        const int idx = tid + it * ROW_THREADS;
+        if (idx < nv) {
+            const Vec8<scalar_t> w = wv[idx];
+            Vec8<scalar_t> o;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j)
+                o.v[j] = static_cast<scalar_t>(
+                    static_cast<float>(cached[it].v[j]) * scale * (1.f + static_cast<float>(w.v[j])));
+            ov[idx] = o;
+        }
     }
 }
 
 // Vectorized gated RMSNorm (GDN output). Same alignment/mapping requirements.
-template <typename scalar_t, int ROW_THREADS>
+// Stores x and gate in lowp Vec8 registers to cut register pressure in half.
+template <typename scalar_t, int ROW_THREADS, int ITEMS = 1>
 __global__ void norm_gated_vec(const scalar_t* __restrict__ x,
                                const scalar_t* __restrict__ gate,
                                const scalar_t* __restrict__ weight,
@@ -115,32 +134,91 @@ __global__ void norm_gated_vec(const scalar_t* __restrict__ x,
     if (row >= M) return;
     const int64_t base = static_cast<int64_t>(row) * D;
     const int nv = D >> 3;
+    const Vec8<scalar_t>* __restrict__ xv = reinterpret_cast<const Vec8<scalar_t>*>(x + base);
+    const Vec8<scalar_t>* __restrict__ gv = reinterpret_cast<const Vec8<scalar_t>*>(gate + base);
+    const Vec8<scalar_t>* __restrict__ wv = reinterpret_cast<const Vec8<scalar_t>*>(weight);
+    Vec8<scalar_t>* __restrict__ ov = reinterpret_cast<Vec8<scalar_t>*>(output + base);
     __shared__ float scratch[WARPS];
-    float vals[8], gates[8];
+    Vec8<scalar_t> xs[ITEMS], gs[ITEMS];
     float sum = 0.f;
-    if (tid < nv) {
-        const Vec8<scalar_t> a = reinterpret_cast<const Vec8<scalar_t>*>(x + base)[tid];
-        const Vec8<scalar_t> g = reinterpret_cast<const Vec8<scalar_t>*>(gate + base)[tid];
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            vals[j] = static_cast<float>(a.v[j]);
-            gates[j] = static_cast<float>(g.v[j]);
-            sum += vals[j] * vals[j];
+    #pragma unroll
+    for (int it = 0; it < ITEMS; ++it) {
+        const int idx = tid + it * ROW_THREADS;
+        if (idx < nv) {
+            const Vec8<scalar_t> a = xv[idx];
+            const Vec8<scalar_t> g = gv[idx];
+            xs[it] = a;
+            gs[it] = g;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float fv = static_cast<float>(a.v[j]);
+                sum += fv * fv;
+            }
         }
     }
     const float total = (ROW_THREADS == 32) ? warp_sum(sum) : block_sum(sum, scratch);
     const float scale = rsqrtf(total / static_cast<float>(D) + eps);
-    if (tid < nv) {
-        const Vec8<scalar_t> w = reinterpret_cast<const Vec8<scalar_t>*>(weight)[tid];
+    #pragma unroll
+    for (int it = 0; it < ITEMS; ++it) {
+        const int idx = tid + it * ROW_THREADS;
+        if (idx < nv) {
+            const Vec8<scalar_t> w = wv[idx];
+            Vec8<scalar_t> o;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const scalar_t normalized = static_cast<scalar_t>(
+                    static_cast<float>(xs[it].v[j]) * scale);
+                const scalar_t weighted = static_cast<scalar_t>(
+                    static_cast<float>(normalized) * static_cast<float>(w.v[j]));
+                o.v[j] = static_cast<scalar_t>(
+                    static_cast<float>(weighted) * silu_f(static_cast<float>(gs[it].v[j])));
+            }
+            ov[idx] = o;
+        }
+    }
+}
+
+// Two-pass 16B-vectorized gated RMSNorm for large aligned hidden sizes (D > 4096).
+template <typename scalar_t>
+__global__ void norm_gated_vec_large(const scalar_t* __restrict__ x,
+                                     const scalar_t* __restrict__ gate,
+                                     const scalar_t* __restrict__ weight,
+                                     scalar_t* __restrict__ output,
+                                     int M, int D, float eps) {
+    const int row = blockIdx.x;
+    if (row >= M) return;
+    const int64_t base = static_cast<int64_t>(row) * D;
+    const int nv = D >> 3;
+    const Vec8<scalar_t>* __restrict__ xv = reinterpret_cast<const Vec8<scalar_t>*>(x + base);
+    const Vec8<scalar_t>* __restrict__ gv = reinterpret_cast<const Vec8<scalar_t>*>(gate + base);
+    const Vec8<scalar_t>* __restrict__ wv = reinterpret_cast<const Vec8<scalar_t>*>(weight);
+    Vec8<scalar_t>* __restrict__ ov = reinterpret_cast<Vec8<scalar_t>*>(output + base);
+    __shared__ float scratch[WARPS];
+    float sum = 0.f;
+    for (int idx = int(threadIdx.x); idx < nv; idx += THREADS) {
+        const Vec8<scalar_t> a = xv[idx];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float fv = static_cast<float>(a.v[j]);
+            sum += fv * fv;
+        }
+    }
+    const float scale = rsqrtf(block_sum(sum, scratch) / static_cast<float>(D) + eps);
+    for (int idx = int(threadIdx.x); idx < nv; idx += THREADS) {
+        const Vec8<scalar_t> a = xv[idx];
+        const Vec8<scalar_t> g = gv[idx];
+        const Vec8<scalar_t> w = wv[idx];
         Vec8<scalar_t> o;
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            const scalar_t normalized = static_cast<scalar_t>(vals[j] * scale);
+            const scalar_t normalized = static_cast<scalar_t>(
+                static_cast<float>(a.v[j]) * scale);
             const scalar_t weighted = static_cast<scalar_t>(
                 static_cast<float>(normalized) * static_cast<float>(w.v[j]));
-            o.v[j] = static_cast<scalar_t>(static_cast<float>(weighted) * silu_f(gates[j]));
+            o.v[j] = static_cast<scalar_t>(
+                static_cast<float>(weighted) * silu_f(static_cast<float>(g.v[j])));
         }
-        reinterpret_cast<Vec8<scalar_t>*>(output + base)[tid] = o;
+        ov[idx] = o;
     }
 }
 

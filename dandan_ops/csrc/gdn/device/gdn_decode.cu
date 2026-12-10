@@ -72,16 +72,11 @@ at::Tensor gdn_recurrent(const at::Tensor& q, const at::Tensor& k, const at::Ten
     auto out = at::empty_like(v);
     if (B * Hv == 0) return out;
     auto stream = c10::cuda::getCurrentCUDAStream(q.get_device()).stream();
-    const int warps = static_cast<int>(D) / 32;
-    const int smem = static_cast<int>((D * D + 3 * D + 2 * warps) * sizeof(float));
+    const int col_tiles = static_cast<int>(D) / 32;
     auto kernel = gdn_recurrent_kernel<at::BFloat16>;
-    static int configured_smem = 0;
-    if (smem > configured_smem) {
-        C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
-        configured_smem = smem;
-    }
     const float q_scale = 1.0f / std::sqrt(static_cast<float>(D));
-    kernel<<<static_cast<int>(B * Hv), static_cast<int>(D), smem, stream>>>(
+    const dim3 grid(static_cast<unsigned>(B * Hv), static_cast<unsigned>(col_tiles));
+    kernel<<<grid, 32, 0, stream>>>(
         q.data_ptr<at::BFloat16>(), k.data_ptr<at::BFloat16>(), v.data_ptr<at::BFloat16>(),
         b.data_ptr<at::BFloat16>(), a.data_ptr<at::BFloat16>(), A_log.data_ptr<float>(),
         dt_bias.data_ptr<float>(), state.data_ptr<float>(), out.data_ptr<at::BFloat16>(),
